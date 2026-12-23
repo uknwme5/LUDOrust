@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::app::{App, Phase, Screen, LOGICAL_WIDTH};
+use crate::audio_android::AudioPlayer;
 use crate::render::Canvas;
 use crate::ui::UiRenderer;
 
@@ -64,8 +65,8 @@ const STATE_STOP: c_int = 4;
 const MIN_LOGICAL_H: i32 = 1280;
 const MAX_LOGICAL_H: i32 = 2400;
 
-/// Frame pacing for animated screens (~30 fps), in milliseconds.
-const FRAME_MS: u64 = 33;
+/// Frame pacing for animated screens (~60 fps), in milliseconds.
+const FRAME_MS: u64 = 16;
 
 // ---------------------------------------------------------------------------
 // NDK types and functions
@@ -245,6 +246,7 @@ struct Inner {
     redraw: bool,
     resize: bool,
     focus: bool,
+    content_rect: Option<(i32, i32, i32, i32)>,
 }
 
 struct Shared {
@@ -432,10 +434,15 @@ unsafe extern "C" fn cb_input_queue_destroyed(
     cb_set_input(activity, 0);
 }
 
-unsafe extern "C" fn cb_content_rect_changed(activity: *mut ANativeActivity, _rect: *const ARect) {
-    // Layout insets changed; schedule a repaint so the screen never stays stale.
+unsafe extern "C" fn cb_content_rect_changed(activity: *mut ANativeActivity, rect: *const ARect) {
+    // Capture visible content rect insets so footers and headers stay clear of
+    // system gesture bars and display cutouts.
     let shared = shared_of(activity);
     if let Ok(mut g) = shared.inner.lock() {
+        if !rect.is_null() {
+            let r = &*rect;
+            g.content_rect = Some((r.left, r.top, r.right, r.bottom));
+        }
         g.redraw = true;
         shared.wake();
     }
@@ -461,6 +468,7 @@ unsafe extern "C" fn cb_low_memory(activity: *mut ANativeActivity) {
 struct Engine {
     activity: *mut ANativeActivity,
     app: App,
+    audio: Option<AudioPlayer>,
     renderer: Option<UiRenderer>,
     canvas: Option<Canvas>,
     /// Raw pointer to the current `ANativeWindow` (0 when there is none).
@@ -469,6 +477,7 @@ struct Engine {
     /// Physical surface size (window pixels) used for touch mapping.
     phys_w: i32,
     phys_h: i32,
+    last_content_rect: Option<(i32, i32, i32, i32)>,
     base: Instant,
     last_frame: Option<u64>,
     dirty: bool,
@@ -477,19 +486,56 @@ struct Engine {
 
 impl Engine {
     fn new(activity: *mut ANativeActivity) -> Self {
+        let audio = AudioPlayer::new();
+        if audio.is_none() {
+            log(ANDROID_LOG_WARN, "OpenSL ES audio unavailable; running silent");
+        }
         Self {
             activity,
             app: App::new(1600.0),
+            audio,
             renderer: None,
             canvas: None,
             window: 0,
             logical_h: 1600,
             phys_w: LOGICAL_WIDTH as i32,
             phys_h: 1600,
+            last_content_rect: None,
             base: Instant::now(),
             last_frame: None,
             dirty: true,
             frames_presented: 0,
+        }
+    }
+
+    fn apply_content_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        if let Some(r) = rect {
+            self.last_content_rect = Some(r);
+        }
+        let Some((_l, top, _r, bottom)) = self.last_content_rect else {
+            return;
+        };
+        if self.phys_h <= 0 {
+            return;
+        }
+        let scale = self.logical_h as f32 / self.phys_h as f32;
+        let safe_top = (top.max(0) as f32 * scale).clamp(0.0, 140.0);
+        let raw_bottom = (self.phys_h - bottom).max(0) as f32 * scale;
+        let safe_bottom = raw_bottom.clamp(0.0, 180.0);
+        self.app.set_insets(safe_top, safe_bottom);
+        self.dirty = true;
+    }
+
+    fn drain_audio(&mut self) {
+        let sounds = self.app.take_sounds();
+        if let Some(audio) = &self.audio {
+            if self.app.muted {
+                audio.clear();
+            } else {
+                for ev in sounds {
+                    audio.play(ev);
+                }
+            }
         }
     }
 
@@ -527,7 +573,12 @@ impl Engine {
         };
         if need_build {
             let t0 = Instant::now();
-            self.renderer = Some(UiRenderer::new(LOGICAL_WIDTH as usize, logical_h));
+            self.renderer = Some(UiRenderer::new_with_insets(
+                LOGICAL_WIDTH as usize,
+                logical_h,
+                self.app.safe_top,
+                self.app.safe_bottom,
+            ));
             self.canvas = Some(Canvas::new(LOGICAL_WIDTH as usize, logical_h));
             log(
                 ANDROID_LOG_INFO,
@@ -542,6 +593,7 @@ impl Engine {
         self.phys_w = pw;
         self.phys_h = ph;
         self.app.set_height(logical_h as f32);
+        self.apply_content_rect(None);
         self.last_frame = None;
         self.dirty = true;
         log(
@@ -559,6 +611,7 @@ impl Engine {
 
     fn shutdown(&mut self) {
         self.window = 0;
+        self.audio = None;
         self.renderer = None;
         self.canvas = None;
     }
@@ -568,11 +621,16 @@ impl Engine {
         match state {
             STATE_RESUME => {
                 self.app.resume_from_suspend(now);
+                if let Some(audio) = &self.audio {
+                    audio.resume();
+                }
             }
             STATE_PAUSE => {
-                // Freeze timers and, if a game is in progress, open the pause
-                // menu so the player can pick up where they left off.
                 self.app.suspend(now);
+                if let Some(audio) = &self.audio {
+                    audio.clear();
+                    audio.pause();
+                }
                 if self.app.screen == Screen::Game
                     && !matches!(self.app.phase, Phase::GameOver { .. })
                 {
@@ -582,6 +640,10 @@ impl Engine {
             }
             STATE_STOP => {
                 self.app.suspend(now);
+                if let Some(audio) = &self.audio {
+                    audio.clear();
+                    audio.pause();
+                }
                 self.app.pointer_cancel();
                 self.dirty = true;
             }
@@ -723,26 +785,31 @@ unsafe fn android_main(shared: Arc<Shared>, activity: *mut ANativeActivity) {
     loop {
         // ----- 1. Apply everything the UI thread asked for -----
         let sync = {
-            let g = shared.inner.lock().unwrap();
+            let mut g = shared.inner.lock().unwrap();
             if g.destroyed {
                 None
             } else {
+                let cr = g.content_rect.take();
                 Some((
                     g.pending_window,
                     g.pending_input,
                     g.pending_state,
                     g.redraw,
                     g.resize,
+                    cr,
                 ))
             }
         };
-        let Some((want_window, want_input, want_state, redraw, resize)) = sync else {
+        let Some((want_window, want_input, want_state, redraw, resize, content_rect)) = sync else {
             engine.shutdown();
             let mut g = shared.inner.lock().unwrap();
             g.destroy_done = true;
             shared.cv.notify_all();
             break;
         };
+        if content_rect.is_some() {
+            engine.apply_content_rect(content_rect);
+        }
         if redraw {
             if let Ok(mut g) = shared.inner.lock() {
                 g.redraw = false;
@@ -802,9 +869,10 @@ unsafe fn android_main(shared: Arc<Shared>, activity: *mut ANativeActivity) {
             engine.drain_input(cur_input as *mut AInputQueue, now);
         }
 
-        // ----- 3. Advance the game and present a frame when needed -----
+        // ----- 3. Advance the game, play audio and present a frame when needed -----
         let now = engine.now();
         engine.app.update(now);
+        engine.drain_audio();
         let frame_due = cur_window != 0
             && (engine.dirty
                 || (engine.app.is_animating()

@@ -74,15 +74,20 @@ pub fn choose_move(game: &Game, difficulty: Difficulty, rng: &mut Rng) -> Option
 
 /// Static evaluation of a position from `me`'s point of view.
 pub fn evaluate(game: &Game, me: usize) -> f32 {
+    let my_team = game.team(me);
     let mut total = 0.0_f32;
     for player in 0..PLAYERS {
-        let sign = if player == me { 1.0 } else { -1.0 };
+        if !game.is_active(player) {
+            continue;
+        }
+        let sign = if game.team(player) == my_team { 1.0 } else { -1.0 };
         total += sign * evaluate_player(game, player);
     }
     total
 }
 
 fn evaluate_player(game: &Game, player: usize) -> f32 {
+    let my_team = game.team(player);
     let mut score = 0.0_f32;
 
     for token in 0..TOKENS_PER_PLAYER {
@@ -113,7 +118,7 @@ fn evaluate_player(game: &Game, player: usize) -> f32 {
         }
 
         for opp in 0..PLAYERS {
-            if opp == player {
+            if opp == player || !game.is_active(opp) || game.team(opp) == my_team {
                 continue;
             }
             for opp_token in 0..TOKENS_PER_PLAYER {

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use ludo::ai::{choose_move, Difficulty};
-use ludo::app::{App, GameMode, Phase, Screen, SettleReason};
+use ludo::app::{App, CpuMode, GameMode, PassMode, Phase, Screen, SettleReason};
 use ludo::game::Game;
 use ludo::render::Canvas;
 use ludo::rng::Rng;
@@ -114,19 +114,42 @@ fn main() {
     let dir = args.get(1).cloned().unwrap_or_else(|| "docs/screenshots".to_string());
     std::fs::create_dir_all(&dir).expect("create output dir");
 
-    // 1. Menu at the 20:9 logical height.
+    // 1. Menu at the 20:9 logical height (vs CPU + Pass & Play).
     let mut menu = App::new(1600.0);
     menu.now = 1_200;
     save_ppm(&menu, &dir, "menu");
+
+    let mut menu_pass = App::new(1600.0);
+    menu_pass.mode = GameMode::PassPlay;
+    menu_pass.pass_mode = PassMode::TwoVTwo;
+    menu_pass.muted = true;
+    menu_pass.now = 1_200;
+    save_ppm(&menu_pass, &dir, "menu_pass");
 
     let mut menu_short = App::new(1280.0);
     menu_short.now = 1_200;
     save_ppm(&menu_short, &dir, "menu_short");
 
-    // 2. Mid-game, human turn to roll.
+    // 2. Mid-game, human turn to roll (4P FFA).
     let mut game = App::new(1600.0);
     scripted_game(&mut game);
     save_ppm(&game, &dir, "game_roll");
+
+    // 2b. 2v2 Dual-Control board.
+    let mut two_v_two = App::new(1600.0);
+    two_v_two.cpu_mode = CpuMode::TwoVTwo;
+    two_v_two.start_game(GameMode::Cpu, 0);
+    two_v_two.phase = Phase::Rolling { since: 1_000, face: 6 };
+    two_v_two.now = 1_190;
+    save_ppm(&two_v_two, &dir, "game_2v2_roll");
+
+    // 2c. 1v1 board showing dimmed inactive yards.
+    let mut one_v_one = App::new(1600.0);
+    one_v_one.cpu_mode = CpuMode::OneVOne;
+    one_v_one.start_game(GameMode::Cpu, 0);
+    one_v_one.phase = Phase::Roll { since: 1_000 };
+    one_v_one.now = 1_200;
+    save_ppm(&one_v_one, &dir, "game_1v1");
 
     // 3. Human rolled a six, and must now pick a token.
     game.game.roll(6);

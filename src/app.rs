@@ -1,9 +1,11 @@
-//! Platform-independent application state: menu, turn flow, animations and taps.
+//! Platform-independent application state: menu, turn flow, animations, audio
+//! events and taps.
 
 use std::f32::consts::TAU;
 
 use crate::ai::{choose_move, Difficulty};
-use crate::game::{Game, PLAYERS};
+use crate::audio::SoundEvent;
+use crate::game::{Game, PLAYERS, YARD};
 use crate::render::Color;
 use crate::rng::Rng;
 use crate::theme::{GOLD, ORANGE, PLAYER_COLORS, PLAYER_LIGHTS};
@@ -11,9 +13,13 @@ use crate::ui;
 
 pub const LOGICAL_WIDTH: f32 = 720.0;
 
-pub const CPU_ROLL_DELAY: u64 = 620;
-pub const CPU_MOVE_DELAY: u64 = 680;
-pub const ROLL_ANIM_MS: u64 = 620;
+/// Default bottom safe-area inset (logical px) so footers stay well clear of
+/// Android gesture navigation bars even when edge-to-edge reports zero insets.
+pub const DEFAULT_SAFE_BOTTOM: f32 = 76.0;
+
+pub const CPU_ROLL_DELAY: u64 = 580;
+pub const CPU_MOVE_DELAY: u64 = 620;
+pub const ROLL_ANIM_MS: u64 = 580;
 pub const HUMAN_SINGLE_MOVE_DELAY: u64 = 380;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +35,124 @@ pub enum GameMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuMode {
+    OneVOne,
+    FourFfa,
+    TwoVTwo,
+}
+
+impl CpuMode {
+    pub const ALL: [CpuMode; 3] = [CpuMode::OneVOne, CpuMode::FourFfa, CpuMode::TwoVTwo];
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            CpuMode::OneVOne => 0,
+            CpuMode::FourFfa => 1,
+            CpuMode::TwoVTwo => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CpuMode::OneVOne => "1v1",
+            CpuMode::FourFfa => "4P FFA",
+            CpuMode::TwoVTwo => "2v2",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            CpuMode::OneVOne => "You (Red) vs CPU (Yellow) · Opposite corners",
+            CpuMode::FourFfa => "You (Red) vs 3 CPUs · Free-for-all",
+            CpuMode::TwoVTwo => "You: Red + Yellow (8) vs CPU: Green + Blue (8)",
+        }
+    }
+
+    /// Returns `(active_seats, team_ids, is_cpu)`.
+    pub fn setup(self) -> ([bool; PLAYERS], [u8; PLAYERS], [bool; PLAYERS]) {
+        match self {
+            CpuMode::OneVOne => ([true, false, true, false], [0, 1, 2, 3], [false, true, true, true]),
+            CpuMode::FourFfa => ([true, true, true, true], [0, 1, 2, 3], [false, true, true, true]),
+            CpuMode::TwoVTwo => ([true, true, true, true], [0, 1, 0, 1], [false, true, false, true]),
+        }
+    }
+}
+
+impl Default for CpuMode {
+    fn default() -> Self {
+        CpuMode::FourFfa
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassMode {
+    TwoP,
+    ThreeP,
+    FourP,
+    TwoVTwo,
+}
+
+impl PassMode {
+    pub const ALL: [PassMode; 4] = [
+        PassMode::TwoP,
+        PassMode::ThreeP,
+        PassMode::FourP,
+        PassMode::TwoVTwo,
+    ];
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            PassMode::TwoP => 0,
+            PassMode::ThreeP => 1,
+            PassMode::FourP => 2,
+            PassMode::TwoVTwo => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PassMode::TwoP => "2P",
+            PassMode::ThreeP => "3P",
+            PassMode::FourP => "4P",
+            PassMode::TwoVTwo => "2v2",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            PassMode::TwoP => "P1 (Red) vs P2 (Yellow) · Opposite corners",
+            PassMode::ThreeP => "P1 (Red), P2 (Green) & P3 (Yellow)",
+            PassMode::FourP => "4 players · Red, Green, Yellow & Blue",
+            PassMode::TwoVTwo => "P1: Red + Yellow (8) vs P2: Green + Blue (8)",
+        }
+    }
+
+    /// Returns `(active_seats, team_ids, is_cpu)`.
+    pub fn setup(self) -> ([bool; PLAYERS], [u8; PLAYERS], [bool; PLAYERS]) {
+        match self {
+            PassMode::TwoP => ([true, false, true, false], [0, 1, 2, 3], [false; PLAYERS]),
+            PassMode::ThreeP => ([true, true, true, false], [0, 1, 2, 3], [false; PLAYERS]),
+            PassMode::FourP => ([true, true, true, true], [0, 1, 2, 3], [false; PLAYERS]),
+            PassMode::TwoVTwo => ([true, true, true, true], [0, 1, 0, 1], [false; PLAYERS]),
+        }
+    }
+}
+
+impl Default for PassMode {
+    fn default() -> Self {
+        PassMode::FourP
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettleNext {
     EndTurn,
     GameOver,
@@ -41,6 +165,24 @@ pub enum SettleReason {
     RoundOver,
 }
 
+/// Captured token held visually on its old square until the moving token lands.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingCapture {
+    pub player: usize,
+    pub token: usize,
+    pub progress: i8,
+}
+
+/// Expanding ring burst displayed right when a token is captured.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureFlash {
+    pub gx: f32,
+    pub gy: f32,
+    pub color: Color,
+    pub since: u64,
+    pub duration: u64,
+}
+
 /// The game-flow phase. Game rules live in [`Game`]; this enum only controls
 /// pacing and animation.
 #[derive(Clone, Debug)]
@@ -49,7 +191,16 @@ pub enum Phase {
     Roll { since: u64 },
     Rolling { since: u64, face: u8 },
     Choose { since: u64 },
-    Moving { token: usize, path: Vec<(f32, f32)>, since: u64, duration_ms: f32, extra: bool },
+    Moving {
+        token: usize,
+        path: Vec<(f32, f32)>,
+        since: u64,
+        duration_ms: f32,
+        extra: bool,
+        reached_home: bool,
+        last_hop_step: usize,
+        captures: Vec<PendingCapture>,
+    },
     Settle { until: u64, next: SettleNext, reason: SettleReason },
     GameOver { since: u64 },
 }
@@ -84,12 +235,16 @@ pub struct Press {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    MenuCpu,
-    MenuPass,
+    MenuTabCpu,
+    MenuTabPass,
+    MenuFormat(usize),
     MenuDifficulty(usize),
+    MenuStart,
+    ToggleMute,
     PauseOpen,
     PauseResume,
     PauseRestart,
+    PauseMute,
     PauseQuit,
     Roll,
     Token(usize),
@@ -113,8 +268,13 @@ pub struct Confetti {
 pub struct App {
     /// Logical height for the current window aspect ratio (width is always 720).
     pub h: f32,
+    /// Display cutout / system bar insets in logical pixels.
+    pub safe_top: f32,
+    pub safe_bottom: f32,
     pub screen: Screen,
     pub mode: GameMode,
+    pub cpu_mode: CpuMode,
+    pub pass_mode: PassMode,
     pub difficulty: Difficulty,
     pub game: Game,
     pub is_cpu: [bool; PLAYERS],
@@ -124,7 +284,10 @@ pub struct App {
     pub pause_started: u64,
     pub press: Option<Press>,
     pub toast: Option<Toast>,
+    pub capture_flashes: Vec<CaptureFlash>,
     pub confetti: Vec<Confetti>,
+    pub muted: bool,
+    pending_sounds: Vec<SoundEvent>,
     pub now: u64,
     pub suspend_started: Option<u64>,
 }
@@ -133,8 +296,12 @@ impl App {
     pub fn new(h: f32) -> Self {
         Self {
             h: h.max(900.0),
+            safe_top: 0.0,
+            safe_bottom: DEFAULT_SAFE_BOTTOM,
             screen: Screen::Menu,
             mode: GameMode::Cpu,
+            cpu_mode: CpuMode::FourFfa,
+            pass_mode: PassMode::FourP,
             difficulty: Difficulty::Normal,
             game: Game::new(),
             is_cpu: [false, true, true, true],
@@ -144,7 +311,10 @@ impl App {
             pause_started: 0,
             press: None,
             toast: None,
+            capture_flashes: Vec::new(),
             confetti: Vec::new(),
+            muted: false,
+            pending_sounds: Vec::new(),
             now: 0,
             suspend_started: None,
         }
@@ -154,18 +324,165 @@ impl App {
         self.h = h.max(900.0);
     }
 
+    pub fn set_insets(&mut self, safe_top: f32, safe_bottom: f32) {
+        self.safe_top = safe_top.max(0.0);
+        self.safe_bottom = safe_bottom.max(DEFAULT_SAFE_BOTTOM);
+    }
+
+    fn emit_sound(&mut self, ev: SoundEvent) {
+        if !self.muted {
+            self.pending_sounds.push(ev);
+        }
+    }
+
+    /// Drain queued sound effects for the platform audio player.
+    pub fn take_sounds(&mut self) -> Vec<SoundEvent> {
+        std::mem::take(&mut self.pending_sounds)
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if self.muted {
+            self.pending_sounds.clear();
+        } else {
+            self.emit_sound(SoundEvent::UiClick);
+        }
+    }
+
     pub fn current_player(&self) -> usize {
         self.game.current()
     }
 
+    /// Short seat label shown on the 4 player cards.
     pub fn player_name(&self, player: usize) -> &'static str {
-        if self.mode == GameMode::Cpu && player == 0 {
-            "YOU"
-        } else if self.is_cpu[player] {
-            crate::theme::CPU_NAMES[player]
-        } else {
-            crate::theme::PLAYER_NAMES[player]
+        if !self.game.is_active(player) {
+            return "OFF";
         }
+        match self.mode {
+            GameMode::Cpu => match self.cpu_mode {
+                CpuMode::OneVOne => match player {
+                    0 => "YOU",
+                    2 => "CPU",
+                    _ => "OFF",
+                },
+                CpuMode::FourFfa => crate::theme::CPU_NAMES[player],
+                CpuMode::TwoVTwo => match player {
+                    0 | 2 => "YOU",
+                    _ => "CPU",
+                },
+            },
+            GameMode::PassPlay => match self.pass_mode {
+                PassMode::TwoP => match player {
+                    0 => "P1",
+                    2 => "P2",
+                    _ => "OFF",
+                },
+                PassMode::ThreeP => match player {
+                    0 => "P1",
+                    1 => "P2",
+                    2 => "P3",
+                    _ => "OFF",
+                },
+                PassMode::FourP => crate::theme::PLAYER_NAMES[player],
+                PassMode::TwoVTwo => match player {
+                    0 | 2 => "P1",
+                    _ => "P2",
+                },
+            },
+        }
+    }
+
+    /// Turn banner text for the active seat.
+    pub fn turn_label(&self, player: usize) -> String {
+        let color_name = crate::theme::PLAYER_NAMES[player];
+        match self.mode {
+            GameMode::Cpu => match self.cpu_mode {
+                CpuMode::OneVOne => {
+                    if player == 0 {
+                        "YOUR TURN".to_string()
+                    } else {
+                        "CPU'S TURN".to_string()
+                    }
+                }
+                CpuMode::FourFfa => {
+                    if player == 0 {
+                        "YOUR TURN".to_string()
+                    } else {
+                        format!("{}'S TURN", crate::theme::CPU_NAMES[player])
+                    }
+                }
+                CpuMode::TwoVTwo => {
+                    if !self.is_cpu[player] {
+                        format!("YOUR TURN · {color_name}")
+                    } else {
+                        format!("CPU · {color_name}'S TURN")
+                    }
+                }
+            },
+            GameMode::PassPlay => match self.pass_mode {
+                PassMode::TwoP | PassMode::ThreeP => {
+                    format!("{} · {color_name}'S TURN", self.player_name(player))
+                }
+                PassMode::FourP => format!("{color_name}'S TURN"),
+                PassMode::TwoVTwo => {
+                    format!("{} · {color_name}'S TURN", self.player_name(player))
+                }
+            },
+        }
+    }
+
+    /// Headline & subtitle for the victory overlay.
+    pub fn victory_text(&self, winner: usize) -> (String, String) {
+        if self.game.is_team_mode() {
+            let team = self.game.team(winner);
+            let heading = match self.mode {
+                GameMode::Cpu => {
+                    if team == 0 {
+                        "YOU WIN!".to_string()
+                    } else {
+                        "CPU WINS!".to_string()
+                    }
+                }
+                GameMode::PassPlay => {
+                    if team == 0 {
+                        "P1 WINS!".to_string()
+                    } else {
+                        "P2 WINS!".to_string()
+                    }
+                }
+            };
+            let sub = if self.mode == GameMode::Cpu && team == 0 {
+                "All 8 of your team tokens made it home!".to_string()
+            } else {
+                "All 8 team tokens made it home. Rematch?".to_string()
+            };
+            (heading, sub)
+        } else {
+            let name = self.player_name(winner);
+            let heading = if self.mode == GameMode::Cpu && winner == 0 {
+                "YOU WIN!".to_string()
+            } else {
+                format!("{name} WINS!")
+            };
+            let sub = if self.mode == GameMode::Cpu && winner != 0 {
+                "All four tokens are home. Rematch?".to_string()
+            } else if self.mode == GameMode::Cpu {
+                "All four of your tokens made it home.".to_string()
+            } else {
+                "All four tokens are home. Well played!".to_string()
+            };
+            (heading, sub)
+        }
+    }
+
+    /// Unique cache key for the current game-over overlay state.
+    pub fn game_over_key(&self) -> u64 {
+        let winner = self.game.winner().unwrap_or(0) as u64;
+        let mode_bits = match self.mode {
+            GameMode::Cpu => self.cpu_mode.index() as u64,
+            GameMode::PassPlay => 4 + self.pass_mode.index() as u64,
+        };
+        winner * 16 + mode_bits
     }
 
     pub fn is_human_turn(&self) -> bool {
@@ -174,16 +491,18 @@ impl App {
 
     pub fn start_game(&mut self, mode: GameMode, now: u64) {
         self.mode = mode;
-        self.is_cpu = match mode {
-            GameMode::Cpu => [false, true, true, true],
-            GameMode::PassPlay => [false, false, false, false],
+        let (active, team, is_cpu) = match mode {
+            GameMode::Cpu => self.cpu_mode.setup(),
+            GameMode::PassPlay => self.pass_mode.setup(),
         };
-        self.game = Game::new();
+        self.is_cpu = is_cpu;
+        self.game = Game::with_setup(active, team);
         self.screen = Screen::Game;
         self.paused = false;
         self.pause_started = 0;
         self.press = None;
         self.toast = None;
+        self.capture_flashes.clear();
         self.confetti.clear();
         self.phase = Phase::Roll { since: now };
         self.now = now;
@@ -195,6 +514,7 @@ impl App {
         self.paused = false;
         self.press = None;
         self.toast = None;
+        self.capture_flashes.clear();
         self.confetti.clear();
     }
 
@@ -227,6 +547,9 @@ impl App {
         if let Some(p) = &mut self.press {
             p.since += delta;
         }
+        for f in &mut self.capture_flashes {
+            f.since += delta;
+        }
     }
 
     /// Called by the platform when the activity is paused/backgrounded.
@@ -253,6 +576,9 @@ impl App {
         if self.screen != Screen::Game || self.paused {
             return;
         }
+
+        // Expire finished capture flashes.
+        self.capture_flashes.retain(|f| now.saturating_sub(f.since) < f.duration);
 
         match self.phase.clone() {
             Phase::Roll { since } => {
@@ -281,9 +607,21 @@ impl App {
                     self.execute_move(0, now);
                 }
             }
-            Phase::Moving { since, duration_ms, extra, .. } => {
+            Phase::Moving { path, since, duration_ms, extra, reached_home, last_hop_step, captures, .. } => {
+                let segs = path.len().saturating_sub(1);
+                if segs > 0 {
+                    let elapsed = now.saturating_sub(since) as f32;
+                    let t = (elapsed / duration_ms.max(1.0)).clamp(0.0, 0.999);
+                    let cur_step = (t * segs as f32).floor() as usize;
+                    if cur_step > last_hop_step && cur_step < segs {
+                        if let Phase::Moving { last_hop_step: ls, .. } = &mut self.phase {
+                            *ls = cur_step;
+                        }
+                        self.emit_sound(SoundEvent::TokenHop(cur_step.min(6) as u8));
+                    }
+                }
                 if (now as f64) >= since as f64 + duration_ms as f64 {
-                    self.finish_move(now, extra);
+                    self.finish_move(now, extra, reached_home, &captures);
                 }
             }
             Phase::Settle { until, next, .. } => {
@@ -296,6 +634,7 @@ impl App {
                         SettleNext::GameOver => {
                             self.phase = Phase::GameOver { since: now };
                             self.init_confetti();
+                            self.emit_sound(SoundEvent::WinFanfare);
                         }
                     }
                 }
@@ -313,6 +652,7 @@ impl App {
         self.phase = Phase::Rolling { since: now, face: value };
         self.toast = None;
         self.press = None;
+        self.emit_sound(SoundEvent::DiceRoll);
     }
 
     fn finish_roll(&mut self, now: u64) {
@@ -367,16 +707,32 @@ impl App {
         };
         let result = self.game.apply_move(move_index);
 
-        let path: Vec<(f32, f32)> = result
-            .path
-            .iter()
-            .map(|&progress| Game::token_grid_pos(player, mv.token, progress))
-            .collect();
+        // Always include the starting square so every roll (including 1!) hops
+        // cleanly tile-by-tile instead of teleporting onto the first tile.
+        let mut path: Vec<(f32, f32)> = Vec::with_capacity(result.path.len() + 1);
+        if mv.from != YARD {
+            path.push(Game::token_grid_pos(player, mv.token, mv.from));
+        }
+        for &progress in &result.path {
+            path.push(Game::token_grid_pos(player, mv.token, progress));
+        }
+
+        let hops = path.len().saturating_sub(1);
         let duration_ms = if mv.enters {
-            300.0
+            340.0
         } else {
-            95.0 * result.path.len() as f32 + 70.0
+            150.0 * hops as f32 + 45.0
         };
+
+        let pending_captures: Vec<PendingCapture> = result
+            .captures
+            .iter()
+            .map(|c| PendingCapture {
+                player: c.player,
+                token: c.token,
+                progress: c.progress,
+            })
+            .collect();
 
         self.toast = None;
         if result.winner.is_none() {
@@ -390,19 +746,45 @@ impl App {
         }
 
         self.press = None;
+        self.emit_sound(SoundEvent::TokenHop(0));
         self.phase = Phase::Moving {
             token: mv.token,
             path,
             since: now,
             duration_ms,
             extra: result.extra_turn,
+            reached_home: result.reached_home,
+            last_hop_step: 0,
+            captures: pending_captures,
         };
     }
 
-    fn finish_move(&mut self, now: u64, extra: bool) {
+    fn finish_move(
+        &mut self,
+        now: u64,
+        extra: bool,
+        reached_home: bool,
+        captures: &[PendingCapture],
+    ) {
+        if !captures.is_empty() {
+            self.emit_sound(SoundEvent::Capture);
+            for cap in captures {
+                let (gx, gy) = Game::token_grid_pos(cap.player, cap.token, cap.progress);
+                self.capture_flashes.push(CaptureFlash {
+                    gx,
+                    gy,
+                    color: PLAYER_COLORS[cap.player],
+                    since: now,
+                    duration: 440,
+                });
+            }
+        } else if reached_home {
+            self.emit_sound(SoundEvent::TokenHome);
+        }
+
         if self.game.winner().is_some() {
             self.phase = Phase::Settle {
-                until: now + 850,
+                until: now + 780,
                 next: SettleNext::GameOver,
                 reason: SettleReason::RoundOver,
             };
@@ -449,17 +831,34 @@ impl App {
     pub fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         match self.screen {
             Screen::Menu => {
-                let ml = ui::menu_layout(self.h);
-                if ml.cpu.contains(x, y) {
-                    return Some(Hit::MenuCpu);
+                let ml = ui::menu_layout(self.h, self.safe_bottom, self.safe_top);
+                if ml.mute.contains(x, y) {
+                    return Some(Hit::ToggleMute);
                 }
-                if ml.pass.contains(x, y) {
-                    return Some(Hit::MenuPass);
+                if ml.tab(0).contains(x, y) {
+                    return Some(Hit::MenuTabCpu);
                 }
-                for i in 0..3 {
-                    if ml.segment(i).contains(x, y) {
-                        return Some(Hit::MenuDifficulty(i));
+                if ml.tab(1).contains(x, y) {
+                    return Some(Hit::MenuTabPass);
+                }
+                let fmt_count = match self.mode {
+                    GameMode::Cpu => CpuMode::ALL.len(),
+                    GameMode::PassPlay => PassMode::ALL.len(),
+                };
+                for i in 0..fmt_count {
+                    if ml.format_seg(i, fmt_count).contains(x, y) {
+                        return Some(Hit::MenuFormat(i));
                     }
+                }
+                if self.mode == GameMode::Cpu {
+                    for i in 0..3 {
+                        if ml.level_seg(i).contains(x, y) {
+                            return Some(Hit::MenuDifficulty(i));
+                        }
+                    }
+                }
+                if ml.start.contains(x, y) {
+                    return Some(Hit::MenuStart);
                 }
                 None
             }
@@ -482,13 +881,16 @@ impl App {
                     if pl.restart.contains(x, y) {
                         return Some(Hit::PauseRestart);
                     }
+                    if pl.mute.contains(x, y) {
+                        return Some(Hit::PauseMute);
+                    }
                     if pl.quit.contains(x, y) {
                         return Some(Hit::PauseQuit);
                     }
                     return None;
                 }
 
-                let gl = ui::game_layout(self.h);
+                let gl = ui::game_layout(self.h, self.safe_bottom, self.safe_top);
                 if gl.header_menu.contains(x, y) {
                     return Some(Hit::PauseOpen);
                 }
@@ -500,14 +902,12 @@ impl App {
 
                 match self.phase {
                     Phase::Roll { .. } => {
-                        // The whole control card is a generous roll target.
                         if gl.controls.contains(x, y) {
                             return Some(Hit::Roll);
                         }
                     }
                     Phase::Choose { .. } => {
                         let moves = self.game.legal_moves();
-                        // Prefer directly tapping a glowing token.
                         let mut best: Option<(f32, usize)> = None;
                         for (index, mv) in moves.iter().enumerate() {
                             let progress = self.game.token(current, mv.token);
@@ -521,7 +921,6 @@ impl App {
                         if let Some((_, index)) = best {
                             return Some(Hit::Token(index));
                         }
-                        // Also allow tapping the marked destination square.
                         let mut best_dest: Option<(f32, usize)> = None;
                         for (index, mv) in moves.iter().enumerate() {
                             let (gx, gy) = Game::token_grid_pos(current, mv.token, mv.to);
@@ -552,8 +951,6 @@ impl App {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        // Button presses are cancelled by dragging off the target; token presses
-        // are kept forgivingly until release.
         if let Some(press) = self.press {
             let is_button = !matches!(press.hit, Hit::Token(_));
             if is_button && self.hit_at(x, y) != Some(press.hit) {
@@ -567,15 +964,7 @@ impl App {
             return;
         };
         self.update(now);
-        let still_valid = match press.hit {
-            Hit::Token(_) => {
-                // Forgiving token taps: releasing near the original target works
-                // even if the finger drifted by a few pixels.
-                self.hit_at(x, y) == Some(press.hit)
-            }
-            _ => self.hit_at(x, y) == Some(press.hit),
-        };
-        if still_valid {
+        if self.hit_at(x, y) == Some(press.hit) {
             self.activate(press.hit, now);
         }
     }
@@ -587,10 +976,36 @@ impl App {
     pub fn activate(&mut self, hit: Hit, now: u64) {
         self.now = now;
         match hit {
-            Hit::MenuCpu => self.start_game(GameMode::Cpu, now),
-            Hit::MenuPass => self.start_game(GameMode::PassPlay, now),
+            Hit::MenuTabCpu => {
+                if self.mode != GameMode::Cpu {
+                    self.mode = GameMode::Cpu;
+                    self.emit_sound(SoundEvent::UiClick);
+                }
+            }
+            Hit::MenuTabPass => {
+                if self.mode != GameMode::PassPlay {
+                    self.mode = GameMode::PassPlay;
+                    self.emit_sound(SoundEvent::UiClick);
+                }
+            }
+            Hit::MenuFormat(index) => {
+                match self.mode {
+                    GameMode::Cpu => self.cpu_mode = CpuMode::from_index(index),
+                    GameMode::PassPlay => self.pass_mode = PassMode::from_index(index),
+                }
+                self.emit_sound(SoundEvent::UiClick);
+            }
             Hit::MenuDifficulty(index) => {
                 self.difficulty = Difficulty::from_index(index);
+                self.emit_sound(SoundEvent::UiClick);
+            }
+            Hit::MenuStart => {
+                self.emit_sound(SoundEvent::UiClick);
+                let mode = self.mode;
+                self.start_game(mode, now);
+            }
+            Hit::ToggleMute | Hit::PauseMute => {
+                self.toggle_mute();
             }
             Hit::PauseOpen => self.pause(now),
             Hit::PauseResume => self.resume(now),
@@ -661,9 +1076,7 @@ impl App {
                 if self.paused {
                     false
                 } else {
-                    // Turn timers, the dice, hop animations, toasts, the pulsing
-                    // active card and the victory confetti all animate.
-                    !matches!(self.phase, Phase::Idle)
+                    !matches!(self.phase, Phase::Idle) || !self.capture_flashes.is_empty()
                 }
             }
         }
@@ -675,36 +1088,10 @@ mod tests {
     use super::*;
     use crate::game::FINISH;
 
-    fn run_until_settled(app: &mut App, mut now: u64) -> u64 {
-        for _ in 0..2000 {
-            app.update(now);
-            let busy = matches!(app.phase, Phase::Rolling { .. } | Phase::Choose { .. } | Phase::Moving { .. });
-            if !busy && !app.paused {
-                // If an AI is still waiting to roll, keep advancing.
-                if let Phase::Roll { .. } = app.phase {
-                    let cur = app.game.current();
-                    if app.is_cpu[cur] {
-                        now += 50;
-                        continue;
-                    }
-                }
-                return now;
-            }
-            now += 50;
-        }
-        now
-    }
-
-    #[test]
-    fn cpu_game_finishes_and_has_a_winner() {
-        let mut app = App::new(1600.0);
-        app.rng = Rng::from_seed(12345);
-        app.start_game(GameMode::Cpu, 0);
-
-        // Let the AI drive every seat so the full loop can be exercised quickly.
+    fn run_all_cpu_to_end(app: &mut App) {
         app.is_cpu = [true, true, true, true];
         let mut now = 0u64;
-        for _ in 0..200_000 {
+        for _ in 0..250_000 {
             app.update(now);
             if matches!(app.phase, Phase::GameOver { .. }) {
                 break;
@@ -713,25 +1100,120 @@ mod tests {
         }
         assert!(matches!(app.phase, Phase::GameOver { .. }), "phase = {:?}", app.phase);
         assert!(app.game.winner().is_some());
-        assert_eq!(app.game.home_count(app.game.winner().unwrap()), 4);
         assert!(!app.confetti.is_empty());
+    }
+
+    #[test]
+    fn cpu_game_finishes_and_has_a_winner() {
+        let mut app = App::new(1600.0);
+        app.rng = Rng::from_seed(12345);
+        app.cpu_mode = CpuMode::FourFfa;
+        app.start_game(GameMode::Cpu, 0);
+        run_all_cpu_to_end(&mut app);
+        assert_eq!(app.game.home_count(app.game.winner().unwrap()), 4);
+    }
+
+    #[test]
+    fn cpu_one_vs_one_and_two_vs_two_finish_cleanly() {
+        let mut a1 = App::new(1600.0);
+        a1.rng = Rng::from_seed(42);
+        a1.cpu_mode = CpuMode::OneVOne;
+        a1.start_game(GameMode::Cpu, 0);
+        assert_eq!(a1.game.active_seats(), [true, false, true, false]);
+        run_all_cpu_to_end(&mut a1);
+        let w = a1.game.winner().unwrap();
+        assert!(w == 0 || w == 2);
+
+        let mut a2 = App::new(1600.0);
+        a2.rng = Rng::from_seed(77);
+        a2.cpu_mode = CpuMode::TwoVTwo;
+        a2.start_game(GameMode::Cpu, 0);
+        assert!(a2.game.is_team_mode());
+        run_all_cpu_to_end(&mut a2);
+        let wt = a2.game.winning_team().unwrap();
+        assert_eq!(a2.game.team_home_count(wt), 8);
+    }
+
+    #[test]
+    fn pass_modes_configure_expected_seats_and_teams() {
+        let mut app = App::new(1600.0);
+
+        app.pass_mode = PassMode::TwoP;
+        app.start_game(GameMode::PassPlay, 0);
+        assert_eq!(app.game.active_seats(), [true, false, true, false]);
+        assert!(!app.game.is_team_mode());
+        assert_eq!(app.is_cpu, [false; 4]);
+
+        app.pass_mode = PassMode::ThreeP;
+        app.start_game(GameMode::PassPlay, 0);
+        assert_eq!(app.game.active_seats(), [true, true, true, false]);
+        assert_eq!(app.player_name(3), "OFF");
+
+        app.pass_mode = PassMode::FourP;
+        app.start_game(GameMode::PassPlay, 0);
+        assert_eq!(app.game.active_seats(), [true, true, true, true]);
+        assert!(!app.game.is_team_mode());
+
+        app.pass_mode = PassMode::TwoVTwo;
+        app.start_game(GameMode::PassPlay, 0);
+        assert_eq!(app.game.teams(), [0, 1, 0, 1]);
+        assert!(app.game.is_team_mode());
+        assert_eq!(app.player_name(0), "P1");
+        assert_eq!(app.player_name(2), "P1");
+        assert_eq!(app.player_name(1), "P2");
+        assert_eq!(app.player_name(3), "P2");
+    }
+
+    #[test]
+    fn roll_of_one_builds_two_point_hop_path() {
+        let mut app = App::new(1600.0);
+        app.start_game(GameMode::PassPlay, 0);
+        app.game.debug_set_token(0, 0, 5);
+        app.game.roll(1);
+        app.phase = Phase::Choose { since: 0 };
+        app.execute_move(0, 10);
+        match &app.phase {
+            Phase::Moving { path, .. } => {
+                assert_eq!(path.len(), 2, "roll of 1 must animate from old tile to new tile");
+                assert_eq!(path[0], Game::token_grid_pos(0, 0, 5));
+                assert_eq!(path[1], Game::token_grid_pos(0, 0, 6));
+            }
+            other => panic!("expected Moving, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sound_events_and_mute_toggle_work() {
+        let mut app = App::new(1600.0);
+        app.start_game(GameMode::PassPlay, 0);
+        app.start_roll(10);
+        assert!(app.take_sounds().contains(&SoundEvent::DiceRoll));
+
+        app.toggle_mute();
+        assert!(app.muted);
+        app.phase = Phase::Roll { since: 0 };
+        app.start_roll(20);
+        assert!(app.take_sounds().is_empty());
+
+        app.toggle_mute();
+        assert!(!app.muted);
+        assert!(app.take_sounds().contains(&SoundEvent::UiClick));
     }
 
     #[test]
     fn human_roll_requires_a_tap_and_then_choose_requires_a_tap() {
         let mut app = App::new(1280.0);
         app.rng = Rng::from_seed(99);
+        app.pass_mode = PassMode::FourP;
         app.start_game(GameMode::PassPlay, 1_000);
         app.update(5_000);
-        // No automatic roll for a human.
         assert!(matches!(app.phase, Phase::Roll { .. }));
 
-        let ml = ui::game_layout(app.h);
-        app.pointer_down(ml.controls.x + 30.0, ml.controls.y + 30.0, 5_100);
-        app.pointer_up(ml.controls.x + 30.0, ml.controls.y + 30.0, 5_120);
+        let gl = ui::game_layout(app.h, app.safe_bottom, app.safe_top);
+        app.pointer_down(gl.controls.x + 30.0, gl.controls.y + 30.0, 5_100);
+        app.pointer_up(gl.controls.x + 30.0, gl.controls.y + 30.0, 5_120);
         assert!(matches!(app.phase, Phase::Rolling { .. }));
 
-        // Finish rolling. If no moves, the flow settles; otherwise it waits in Choose.
         app.update(5_900);
         match app.phase {
             Phase::Choose { .. } => {
@@ -741,7 +1223,7 @@ mod tests {
                 let mv = &moves[0];
                 let progress = app.game.token(cur, mv.token);
                 let (gx, gy) = Game::token_grid_pos(cur, mv.token, progress);
-                let (sx, sy) = ml.grid_to_screen(gx, gy);
+                let (sx, sy) = gl.grid_to_screen(gx, gy);
                 app.pointer_down(sx, sy, 6_000);
                 app.pointer_up(sx, sy, 6_020);
                 assert!(matches!(app.phase, Phase::Moving { .. }));
@@ -790,12 +1272,29 @@ mod tests {
     #[test]
     fn back_button_pauses_and_resumes() {
         let mut app = App::new(1600.0);
-        assert!(!app.handle_back(0)); // menu lets the OS close the app
+        assert!(!app.handle_back(0));
         app.start_game(GameMode::Cpu, 10);
         assert!(app.handle_back(20));
         assert!(app.paused);
         assert!(app.handle_back(30));
         assert!(!app.paused);
+    }
+
+    #[test]
+    fn menu_controls_select_modes_and_start() {
+        let mut app = App::new(1600.0);
+        let ml = ui::menu_layout(app.h, app.safe_bottom, app.safe_top);
+        app.pointer_down(ml.tab(1).cx(), ml.tab(1).cy(), 10);
+        app.pointer_up(ml.tab(1).cx(), ml.tab(1).cy(), 20);
+        assert_eq!(app.mode, GameMode::PassPlay);
+        let f = ml.format_seg(3, 4);
+        app.pointer_down(f.cx(), f.cy(), 30);
+        app.pointer_up(f.cx(), f.cy(), 40);
+        assert_eq!(app.pass_mode, PassMode::TwoVTwo);
+        app.pointer_down(ml.start.cx(), ml.start.cy(), 50);
+        app.pointer_up(ml.start.cx(), ml.start.cy(), 60);
+        assert_eq!(app.screen, Screen::Game);
+        assert!(app.game.is_team_mode());
     }
 
     #[test]
@@ -806,8 +1305,6 @@ mod tests {
             app.game.debug_set_token(0, t, FINISH);
         }
         app.game.debug_set_token(0, 3, 55);
-        app.phase = Phase::Choose { since: 0 };
-        // Prepare a roll of 1 by directly rolling the engine; UI only needs the legal move.
         app.game.roll(1);
         app.phase = Phase::Choose { since: 0 };
         app.execute_move(0, 100);
@@ -815,7 +1312,10 @@ mod tests {
         assert!(app.game.winner().is_some());
         app.update(3_000);
         assert!(matches!(app.phase, Phase::Settle { next: SettleNext::GameOver, .. }));
+        let sounds = app.take_sounds();
+        assert!(sounds.contains(&SoundEvent::TokenHome));
         app.update(4_500);
         assert!(matches!(app.phase, Phase::GameOver { .. }));
+        assert!(app.take_sounds().contains(&SoundEvent::WinFanfare));
     }
 }

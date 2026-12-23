@@ -142,6 +142,8 @@ pub struct MoveResult {
 #[derive(Clone, Debug)]
 pub struct Game {
     tokens: [[i8; TOKENS_PER_PLAYER]; PLAYERS],
+    active: [bool; PLAYERS],
+    team: [u8; PLAYERS],
     current: usize,
     dice: u8,
     legal_moves: Vec<Move>,
@@ -158,15 +160,75 @@ impl Default for Game {
 
 impl Game {
     pub fn new() -> Self {
+        Self::with_setup([true, true, true, true], [0, 1, 2, 3])
+    }
+
+    /// Create a match with specific active seats and team assignments.
+    ///
+    /// Seats with the same `team` id cannot capture one another and win
+    /// together once all active seats on that team have finished all 4 tokens.
+    pub fn with_setup(active: [bool; PLAYERS], team: [u8; PLAYERS]) -> Self {
+        let first = (0..PLAYERS).find(|&p| active[p]).unwrap_or(0);
         Self {
             tokens: [[YARD; TOKENS_PER_PLAYER]; PLAYERS],
-            current: 0,
+            active,
+            team,
+            current: first,
             dice: 0,
             legal_moves: Vec::new(),
             six_streak: 0,
             winner: None,
             triple_six: false,
         }
+    }
+
+    pub fn is_active(&self, player: usize) -> bool {
+        self.active[player]
+    }
+
+    pub fn active_seats(&self) -> [bool; PLAYERS] {
+        self.active
+    }
+
+    pub fn team(&self, player: usize) -> u8 {
+        self.team[player]
+    }
+
+    pub fn teams(&self) -> [u8; PLAYERS] {
+        self.team
+    }
+
+    /// Returns true when at least two active seats share a team id (e.g. 2v2).
+    pub fn is_team_mode(&self) -> bool {
+        for a in 0..PLAYERS {
+            if !self.active[a] {
+                continue;
+            }
+            for b in (a + 1)..PLAYERS {
+                if self.active[b] && self.team[a] == self.team[b] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn team_home_count(&self, team_id: u8) -> usize {
+        (0..PLAYERS)
+            .filter(|&p| self.active[p] && self.team[p] == team_id)
+            .map(|p| self.home_count(p))
+            .sum()
+    }
+
+    pub fn team_total_tokens(&self, team_id: u8) -> usize {
+        (0..PLAYERS)
+            .filter(|&p| self.active[p] && self.team[p] == team_id)
+            .count()
+            * TOKENS_PER_PLAYER
+    }
+
+    pub fn winning_team(&self) -> Option<u8> {
+        self.winner.map(|w| self.team[w])
     }
 
     pub fn current(&self) -> usize {
@@ -321,7 +383,10 @@ impl Game {
             let cell = Self::track_index(player, mv.to).expect("track index for track token");
             if !Self::is_safe_cell(cell) {
                 for opponent in 0..PLAYERS {
-                    if opponent == player {
+                    if opponent == player
+                        || !self.active[opponent]
+                        || self.team[opponent] == self.team[player]
+                    {
                         continue;
                     }
                     for token in 0..TOKENS_PER_PLAYER {
@@ -343,7 +408,11 @@ impl Game {
         }
 
         let reached_home = mv.to == FINISH;
-        let winner = if self.tokens[player].iter().all(|&p| p == FINISH) {
+        let my_team = self.team[player];
+        let team_won = (0..PLAYERS)
+            .filter(|&p| self.active[p] && self.team[p] == my_team)
+            .all(|p| self.tokens[p].iter().all(|&pos| pos == FINISH));
+        let winner = if team_won {
             self.winner = Some(player);
             Some(player)
         } else {
@@ -369,12 +438,18 @@ impl Game {
         }
     }
 
-    /// Hand the dice to the next player, resetting per-turn state.
+    /// Hand the dice to the next active unfinished player, resetting per-turn state.
     pub fn end_turn(&mut self) {
         if self.winner.is_some() {
             return;
         }
-        self.current = (self.current + 1) % PLAYERS;
+        for offset in 1..=PLAYERS {
+            let next = (self.current + offset) % PLAYERS;
+            if self.active[next] && self.home_count(next) < TOKENS_PER_PLAYER {
+                self.current = next;
+                break;
+            }
+        }
         self.dice = 0;
         self.six_streak = 0;
         self.legal_moves.clear();
@@ -622,5 +697,65 @@ mod tests {
         for p in 0..PLAYERS {
             assert_eq!(Game::token_grid_pos(p, 0, 0), start_positions[p]);
         }
+    }
+
+    #[test]
+    fn one_vs_one_alternates_opposite_corners() {
+        let mut g = Game::with_setup([true, false, true, false], [0, 1, 2, 3]);
+        assert_eq!(g.current(), 0);
+        g.end_turn();
+        assert_eq!(g.current(), 2);
+        g.end_turn();
+        assert_eq!(g.current(), 0);
+        assert!(!g.is_team_mode());
+    }
+
+    #[test]
+    fn three_player_skips_blue() {
+        let mut g = Game::with_setup([true, true, true, false], [0, 1, 2, 3]);
+        assert_eq!(g.current(), 0);
+        g.end_turn();
+        assert_eq!(g.current(), 1);
+        g.end_turn();
+        assert_eq!(g.current(), 2);
+        g.end_turn();
+        assert_eq!(g.current(), 0);
+    }
+
+    #[test]
+    fn two_vs_two_no_friendly_fire_and_requires_all_eight_home() {
+        let mut g = Game::with_setup([true, true, true, true], [0, 1, 0, 1]);
+        assert!(g.is_team_mode());
+        // Track index 19 is non-safe. Red (0) progress 19, Yellow (2, teammate) progress (19-26+52)=45.
+        set_token(&mut g, 0, 0, 15);
+        set_token(&mut g, 2, 0, 45);
+        g.roll(4);
+        let res = g.apply_move(0);
+        assert!(res.captures.is_empty(), "teammate must not be captured");
+        assert_eq!(g.token(2, 0), 45);
+
+        // Finishing all 4 Red tokens does NOT win yet because Yellow still has tokens left.
+        for t in 0..4 {
+            set_token(&mut g, 0, t, FINISH);
+        }
+        g.winner = None;
+        // Turn rotation skips finished Red (0) and goes Green(1) -> Yellow(2) -> Blue(3) -> Green(1).
+        g.debug_set_current(3);
+        g.end_turn();
+        assert_eq!(g.current(), 1);
+        g.end_turn();
+        assert_eq!(g.current(), 2);
+
+        // Now finish Yellow's last token -> Team 0 wins with 8/8!
+        for t in 0..3 {
+            set_token(&mut g, 2, t, FINISH);
+        }
+        set_token(&mut g, 2, 3, 55);
+        g.roll(1);
+        let res = g.apply_move(0);
+        assert_eq!(res.winner, Some(2));
+        assert_eq!(g.winning_team(), Some(0));
+        assert_eq!(g.team_home_count(0), 8);
+        assert_eq!(g.team_total_tokens(0), 8);
     }
 }

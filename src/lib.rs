@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod app;
+pub mod audio;
 pub mod game;
 pub mod render;
 pub mod rng;
@@ -13,5 +14,7 @@ pub mod text_atlas;
 pub mod theme;
 pub mod ui;
 
+#[cfg(target_os = "android")]
+pub mod audio_android;
 #[cfg(target_os = "android")]
 pub mod platform;

@@ -20,7 +20,7 @@
 
 ## Install on Android
 
-1. Download **`LUDOrust-v1.0.0.apk`** from the [Releases page](https://github.com/uknwme5/LUDOrust/releases/latest).
+1. Download **`LUDOrust-v1.1.0.apk`** from the [Releases page](https://github.com/uknwme5/LUDOrust/releases/latest).
 2. Open the file on your phone and allow installing from this source when prompted.
 3. Launch **LUDOrust** from your app drawer.
 
@@ -28,24 +28,24 @@
 |---|---|
 | **Package** | `com.uknwme5.ludorust` |
 | **Requires** | Android 7.0 (API 24) or newer, arm64-v8a device |
-| **Size** | 1.26 MB |
+| **Size** | 1.29 MB |
 | **Built for** | Android 15 (target SDK 35), 16 KB page compatible |
 | **Signed** | APK Signature Scheme v2 + v3 |
 
-> Prefer the command line? `adb install LUDOrust-v1.0.0.apk` works too.
+> Prefer the command line? `adb install LUDOrust-v1.1.0.apk` works too.
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/menu.png" width="230" alt="Main menu"><br><sub><b>Main menu</b> — pick a mode and CPU difficulty</sub></td>
-    <td align="center"><img src="docs/screenshots/game_roll.png" width="230" alt="Roll phase"><br><sub><b>Your turn</b> — tap the die to roll</sub></td>
-    <td align="center"><img src="docs/screenshots/game_choose.png" width="230" alt="Choose a token"><br><sub><b>Pick a token</b> — legal moves glow</sub></td>
+    <td align="center"><img src="docs/screenshots/menu.png" width="230" alt="Main menu (vs CPU)"><br><sub><b>vs CPU setup</b> — 1v1, 4P FFA, or 2v2</sub></td>
+    <td align="center"><img src="docs/screenshots/menu_pass.png" width="230" alt="Main menu (Pass & Play)"><br><sub><b>Pass & Play setup</b> — 2P, 3P, 4P, or 2v2</sub></td>
+    <td align="center"><img src="docs/screenshots/game_2v2_roll.png" width="230" alt="2v2 tumbling die"><br><sub><b>2v2 Dual-Control</b> — tumbling 3D die & team tags</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/pause.png" width="230" alt="Pause menu"><br><sub><b>Pause</b> — resume, restart or quit</sub></td>
+    <td align="center"><img src="docs/screenshots/game_1v1.png" width="230" alt="1v1 mode"><br><sub><b>1v1 opposite corners</b> — inactive yards dimmed</sub></td>
+    <td align="center"><img src="docs/screenshots/pause.png" width="230" alt="Pause menu"><br><sub><b>Pause</b> — resume, restart, sound toggle, quit</sub></td>
     <td align="center"><img src="docs/screenshots/game_over.png" width="230" alt="Victory screen"><br><sub><b>Victory</b> — confetti for the winner</sub></td>
-    <td align="center"><img src="docs/screenshots/game_roll_short.png" width="230" alt="16:9 layout"><br><sub><b>16:9 screens</b> — layout adapts to aspect ratio</sub></td>
   </tr>
 </table>
 
@@ -54,21 +54,27 @@ All screenshots are rendered by the game's own renderer (see [`src/bin/preview.r
 ## Features
 
 - **Classic Ludo, properly implemented** — 4 players × 4 tokens, 52-square loop, 5-square home column and an exact roll needed to finish.
-- **Two ways to play**
-  - **Play vs CPU** — you are Red against three computer opponents.
-  - **Pass & Play** — four humans share one phone.
-- **Three CPU levels** — Easy often plays a random legal move; Normal picks strong moves with a little noise; Hard always plays the best-scoring move. The evaluation weighs captures, entering from the yard, finishing, safe squares and threats from opponents' tokens within striking distance.
-- **Polished presentation**
-  - Deep navy backdrop, ivory board, glossy 3D-looking tokens and custom typography.
-  - Animated dice, token hops along each square, capture flashes and status toasts.
-  - Safe-square stars, glowing move hints and destination markers.
-  - Pause overlay, victory screen with the winner's medal and confetti.
+- **vs CPU modes**
+  - **1v1** — you (Red) vs 1 CPU (Yellow) on opposite corners.
+  - **4P FFA** — you (Red) vs 3 CPUs in a classic free-for-all.
+  - **2v2 Dual-Control** — you control Red + Yellow (8 tokens) vs CPU controlling Green + Blue (8 tokens); teammates cannot capture each other.
+- **Pass & Play modes**
+  - **2 Players** — 1v1 on opposite corners (Red vs Yellow).
+  - **3 Players** — Red, Green & Yellow.
+  - **4 Players** — free-for-all across all four corners.
+  - **2v2 Dual-Control** — 2 human players, each controlling 2 opposite colors (8 tokens).
+- **Three CPU levels** — Easy often plays a random legal move; Normal picks strong moves with a little noise; Hard always plays the best-scoring move. The evaluation is team-aware and weighs captures, entering from the yard, finishing, safe squares and threats from opponents' tokens within striking distance.
+- **Synthesized sound effects** — zero bloated audio files; crisp procedural PCM audio via OpenSL ES for dice rolls, ascending tile hops, captures, reaching home, win fanfare and UI taps, with a mute/unmute toggle on both the main menu and pause overlay.
+- **Smooth animations (~60 fps)**
+  - Tile-by-tile parabolic token hops (including rolls of 1) with dynamic ground shadows and capture burst rings.
+  - Quick dice roll tumble/spin animation with damped bounce and settle pop.
+  - Safe-square stars, glowing move hints, destination markers, status toasts and victory confetti.
 - **Thoughtful on a phone**
-  - Fullscreen portrait layout that adapts to the screen's aspect ratio.
+  - Fullscreen portrait layout with bottom safe-area padding so footer text clears Android gesture navigation bars.
   - Generous touch targets; the whole control card rolls the die.
   - The back button pauses, resumes, or exits from the menu.
-  - Games auto-pause when the app goes to the background; timers freeze and resume cleanly.
-- **Tiny and dependency-free** — a single 963 KB native library, no Java/Kotlin code, no third-party crates, no network permissions.
+  - Games auto-pause when the app goes to the background; timers and audio freeze and resume cleanly.
+- **Tiny and dependency-free** — a single 997 KB native library, no Java/Kotlin code, no third-party crates, no audio files, no network permissions.
 
 ## How to play
 
@@ -100,7 +106,7 @@ A quick tip: the **MENU** button (or the back button) pauses the game at any tim
 ### Preview / tests on any machine
 
 ```sh
-cargo test --lib                              # 25 unit tests (rules, AI, app flow)
+cargo test --lib                              # 34 unit tests (rules, AI, audio, app flow)
 cargo run --release --bin preview -- docs/screenshots   # render the screens as PPM images
 ```
 
@@ -119,7 +125,7 @@ keytool -genkeypair -keystore ~/.android/ludorust.keystore -storetype PKCS12 \
 
 # Build, align, sign and verify
 ./scripts/build_apk.sh
-# -> dist/LUDOrust-v1.0.0.apk
+# -> dist/LUDOrust-v1.1.0.apk
 ```
 
 The build script does everything without Gradle or Android Studio:
@@ -179,8 +185,10 @@ LUDOrust/
 │   ├── build_apk.sh         # cargo → aapt2 → zipalign → apksigner
 │   └── zipalign.py          # Dependency-free 16 KB zip aligner
 ├── src/
-│   ├── ai.rs                # CPU opponents
-│   ├── app.rs               # Screens, phases, timers, input
+│   ├── ai.rs                # CPU opponents (team-aware)
+│   ├── app.rs               # Screens, modes, phases, timers, audio queue, input
+│   ├── audio.rs             # Procedural PCM sound effect synthesizer & mixer
+│   ├── audio_android.rs     # OpenSL ES audio backend for Android
 │   ├── game.rs              # Ludo rules engine
 │   ├── platform.rs          # Android NativeActivity backend (NDK FFI)
 │   ├── render.rs            # Software rasteriser
@@ -200,7 +208,7 @@ LUDOrust/
 
 ## Testing
 
-- **`cargo test --lib`** — 25 tests covering movement, captures, safe squares, home columns, exact-roll finishing, triple sixes, turn flow, AI move selection, pause/resume timing and full CPU-vs-CPU games.
+- **`cargo test --lib`** — 34 tests covering movement, captures, safe squares, home columns, exact-roll finishing, triple sixes, 1v1/3P/2v2 modes, team wins & friendly-fire protection, synthesized audio bounds, mute toggling, roll-of-1 hop animation paths, AI move selection, pause/resume timing and full CPU-vs-CPU games.
 - **`tools/android_smoke.rs`** — an on-device harness that loads the real `libludo.so`, stubs the `ANativeWindow`/`AInputQueue`/`ANativeActivity_finish` calls and drives the actual game thread: startup handshake, first frame, touches, back key, pause/resume, background/foreground cycles and destroy. It verifies, among other things, that the menu frame produced through the Android path is pixel-identical to the preview screenshot and that quitting to the menu restores that frame exactly.
 
 ## Credits
