@@ -1,6 +1,6 @@
 [package]
 name = "ludorust"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 authors = ["uknwme5"]
 description = "LUDOrust - a classic Ludo board game written in Rust"

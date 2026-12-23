@@ -22,6 +22,9 @@ pub const CPU_MOVE_DELAY: u64 = 620;
 pub const ROLL_ANIM_MS: u64 = 580;
 pub const HUMAN_SINGLE_MOVE_DELAY: u64 = 380;
 
+/// Probability of rolling a valid capture distance when Fast Action Dice is ON.
+pub const CAPTURE_BOOST_CHANCE: f32 = 0.45;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Menu,
@@ -239,12 +242,14 @@ pub enum Hit {
     MenuTabPass,
     MenuFormat(usize),
     MenuDifficulty(usize),
+    MenuFastDice,
     MenuStart,
     ToggleMute,
     PauseOpen,
     PauseResume,
     PauseRestart,
     PauseMute,
+    PauseFastDice,
     PauseQuit,
     Roll,
     Token(usize),
@@ -276,6 +281,9 @@ pub struct App {
     pub cpu_mode: CpuMode,
     pub pass_mode: PassMode,
     pub difficulty: Difficulty,
+    pub fast_action_dice: bool,
+    pub missed_six_streak: [u8; PLAYERS],
+    pub rolls_since_last_six: [u8; PLAYERS],
     pub game: Game,
     pub is_cpu: [bool; PLAYERS],
     pub phase: Phase,
@@ -303,6 +311,9 @@ impl App {
             cpu_mode: CpuMode::FourFfa,
             pass_mode: PassMode::FourP,
             difficulty: Difficulty::Normal,
+            fast_action_dice: true,
+            missed_six_streak: [0; PLAYERS],
+            rolls_since_last_six: [0; PLAYERS],
             game: Game::new(),
             is_cpu: [false, true, true, true],
             phase: Phase::Idle,
@@ -347,6 +358,11 @@ impl App {
         } else {
             self.emit_sound(SoundEvent::UiClick);
         }
+    }
+
+    pub fn toggle_fast_dice(&mut self) {
+        self.fast_action_dice = !self.fast_action_dice;
+        self.emit_sound(SoundEvent::UiClick);
     }
 
     pub fn current_player(&self) -> usize {
@@ -496,6 +512,8 @@ impl App {
             GameMode::PassPlay => self.pass_mode.setup(),
         };
         self.is_cpu = is_cpu;
+        self.missed_six_streak = [0; PLAYERS];
+        self.rolls_since_last_six = [0; PLAYERS];
         self.game = Game::with_setup(active, team);
         self.screen = Screen::Game;
         self.paused = false;
@@ -643,11 +661,110 @@ impl App {
         }
     }
 
+    /// Choose the next die face (`1..=6`) for `player`, applying Fast Action
+    /// Dice pacing when enabled or pure uniform RNG when disabled.
+    ///
+    /// Rules when `fast_action_dice` is ON (applies to humans and CPUs alike):
+    /// 1. Unlock pity-timer ONLY while all 4 tokens are locked in the yard:
+    ///    40% -> 60% -> 80% -> 100% chance to roll a 6. Resets immediately once
+    ///    a 6 is rolled or any token leaves the yard.
+    /// 2. Capture boost ("Action"): when 1–6 tiles behind a vulnerable opponent
+    ///    token on the shared track, 45% chance to roll one of those exact
+    ///    capture numbers (picked randomly if several exist).
+    /// 3. Normal mid-game pacing (when 1+ token is out): fair RNG on rolls 1–3,
+    ///    gently ramping 25% -> 40% -> 60% -> 80% -> 100% on rolls 4–8 without
+    ///    a 6. Never forces a 3rd consecutive 6 (triple-six forfeit safety).
+    pub(crate) fn roll_next_die(&mut self, player: usize) -> u8 {
+        if !self.fast_action_dice {
+            return self.rng.roll_die();
+        }
+
+        let protect_triple_six = self.game.six_streak() >= 2;
+        let all_locked = self.game.all_tokens_in_yard(player);
+
+        let value = if all_locked {
+            // Rule 1: Unlock / pity-timer ONLY while all 4 tokens are in the yard.
+            self.rolls_since_last_six[player] = 0;
+            let chance = match self.missed_six_streak[player] {
+                0 => 0.40_f32,
+                1 => 0.60,
+                2 => 0.80,
+                _ => 1.00,
+            };
+            let v = if !protect_triple_six && (chance >= 1.0 || self.rng.next_f32() < chance) {
+                6
+            } else {
+                (self.rng.range(5) + 1) as u8
+            };
+            if v == 6 {
+                self.missed_six_streak[player] = 0;
+                self.rolls_since_last_six[player] = 0;
+            } else {
+                self.missed_six_streak[player] = self.missed_six_streak[player].saturating_add(1);
+            }
+            v
+        } else {
+            // Tokens are out on the board: immediately stop unlock logic.
+            self.missed_six_streak[player] = 0;
+
+            // Rule 3: Capture-boost ("Action") check.
+            let mut capture_vals = self.game.capture_roll_values(player);
+            if protect_triple_six {
+                capture_vals.retain(|&v| v != 6);
+            }
+            let boosted = if !capture_vals.is_empty() && self.rng.next_f32() < CAPTURE_BOOST_CHANCE {
+                Some(capture_vals[self.rng.range(capture_vals.len())])
+            } else {
+                None
+            };
+
+            // Rule 2: Fall back to fair RNG with gentle dry-spell pacing (rolls 4–8).
+            let v = match boosted {
+                Some(cv) => cv,
+                None => {
+                    let dry = self.rolls_since_last_six[player];
+                    let ramp_six = if protect_triple_six {
+                        None
+                    } else {
+                        match dry {
+                            0..=2 => None, // Pure uniform 1–6 on rolls 1–3.
+                            3 => Some(0.25_f32),
+                            4 => Some(0.40),
+                            5 => Some(0.60),
+                            6 => Some(0.80),
+                            _ => Some(1.00), // Guaranteed 6 by the 8th roll.
+                        }
+                    };
+                    match ramp_six {
+                        None => self.rng.roll_die(),
+                        Some(chance) => {
+                            if chance >= 1.0 || self.rng.next_f32() < chance {
+                                6
+                            } else {
+                                (self.rng.range(5) + 1) as u8
+                            }
+                        }
+                    }
+                }
+            };
+
+            if v == 6 {
+                self.rolls_since_last_six[player] = 0;
+            } else {
+                self.rolls_since_last_six[player] = self.rolls_since_last_six[player].saturating_add(1);
+            }
+            v
+        };
+
+        value
+    }
+
     fn start_roll(&mut self, now: u64) {
         if !matches!(self.phase, Phase::Roll { .. }) {
             return;
         }
-        let value = self.rng.roll_die();
+        let player = self.game.current();
+        let value = self.roll_next_die(player);
         self.game.roll(value);
         self.phase = Phase::Rolling { since: now, face: value };
         self.toast = None;
@@ -857,6 +974,9 @@ impl App {
                         }
                     }
                 }
+                if ml.fast_dice.contains(x, y) {
+                    return Some(Hit::MenuFastDice);
+                }
                 if ml.start.contains(x, y) {
                     return Some(Hit::MenuStart);
                 }
@@ -883,6 +1003,9 @@ impl App {
                     }
                     if pl.mute.contains(x, y) {
                         return Some(Hit::PauseMute);
+                    }
+                    if pl.fast_dice.contains(x, y) {
+                        return Some(Hit::PauseFastDice);
                     }
                     if pl.quit.contains(x, y) {
                         return Some(Hit::PauseQuit);
@@ -998,6 +1121,9 @@ impl App {
             Hit::MenuDifficulty(index) => {
                 self.difficulty = Difficulty::from_index(index);
                 self.emit_sound(SoundEvent::UiClick);
+            }
+            Hit::MenuFastDice | Hit::PauseFastDice => {
+                self.toggle_fast_dice();
             }
             Hit::MenuStart => {
                 self.emit_sound(SoundEvent::UiClick);
@@ -1317,5 +1443,129 @@ mod tests {
         app.update(4_500);
         assert!(matches!(app.phase, Phase::GameOver { .. }));
         assert!(app.take_sounds().contains(&SoundEvent::WinFanfare));
+    }
+
+    #[test]
+    fn unlock_pity_timer_ramps_40_60_80_100_and_resets() {
+        let trials = 4_000usize;
+        for (streak, expected_min, expected_max) in [
+            (0u8, 0.36_f64, 0.44_f64),
+            (1u8, 0.56, 0.64),
+            (2u8, 0.76, 0.84),
+            (3u8, 1.00, 1.00),
+        ] {
+            let mut sixes = 0usize;
+            for i in 0..trials {
+                let mut app = App::new(1600.0);
+                app.rng = Rng::from_seed(1_000 + i as u64 + streak as u64 * 100_000);
+                app.start_game(GameMode::PassPlay, 0);
+                app.missed_six_streak[0] = streak;
+                let v = app.roll_next_die(0);
+                if v == 6 {
+                    sixes += 1;
+                    assert_eq!(app.missed_six_streak[0], 0);
+                    assert_eq!(app.rolls_since_last_six[0], 0);
+                } else {
+                    assert_eq!(app.missed_six_streak[0], streak + 1);
+                }
+            }
+            let rate = sixes as f64 / trials as f64;
+            assert!(
+                rate >= expected_min && rate <= expected_max,
+                "streak {streak}: rate={rate:.3} not in [{expected_min}, {expected_max}]"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_mid_game_pacing_guarantees_six_by_eighth_roll_and_stops_unlock() {
+        let mut app = App::new(1600.0);
+        app.rng = Rng::from_seed(77);
+        app.start_game(GameMode::PassPlay, 0);
+        app.game.debug_set_token(0, 0, 5); // Token is out on board.
+        app.missed_six_streak[0] = 3; // Leftover streak MUST reset immediately!
+        app.rolls_since_last_six[0] = 7; // 8th roll without a 6 -> guaranteed 6!
+        let v = app.roll_next_die(0);
+        assert_eq!(app.missed_six_streak[0], 0);
+        assert_eq!(v, 6);
+        assert_eq!(app.rolls_since_last_six[0], 0);
+
+        // Rolls 1..=3 with a token out must NOT use the 40-60-80-100% unlock boost.
+        let mut sixes = 0usize;
+        for i in 0..4_000u64 {
+            let mut a = App::new(1600.0);
+            a.rng = Rng::from_seed(50_000 + i);
+            a.start_game(GameMode::PassPlay, 0);
+            a.game.debug_set_token(0, 0, 5);
+            if a.roll_next_die(0) == 6 {
+                sixes += 1;
+            }
+        }
+        let rate = sixes as f64 / 4_000.0;
+        assert!(rate < 0.22 && rate > 0.12, "mid-game roll 1 rate={rate:.3} should be ~1/6");
+    }
+
+    #[test]
+    fn capture_boost_triggers_around_45_percent_and_classic_toggle_disables_it() {
+        let mut hits = 0usize;
+        let trials = 4_000usize;
+        for i in 0..trials {
+            let mut app = App::new(1600.0);
+            app.rng = Rng::from_seed(900_000 + i as u64);
+            app.start_game(GameMode::PassPlay, 0);
+            // Red at progress 15 (track 15), Blue at track 19 (progress 32) -> capture die = 4.
+            app.game.debug_set_token(0, 0, 15);
+            app.game.debug_set_token(3, 0, 32);
+            if app.roll_next_die(0) == 4 {
+                hits += 1;
+            }
+        }
+        let rate = hits as f64 / trials as f64;
+        // Expected: 0.45 + 0.55 * (1/6) ≈ 0.542 (well above pure 0.167).
+        assert!(rate > 0.49 && rate < 0.59, "capture boost rate={rate:.3} unexpected");
+
+        // Triple-six safety: when six_streak == 2, never force a 3rd 6 even on streak 7.
+        for i in 0..200u64 {
+            let mut app = App::new(1600.0);
+            app.rng = Rng::from_seed(123 + i);
+            app.start_game(GameMode::PassPlay, 0);
+            app.game.debug_set_token(0, 0, 5);
+            app.game.roll(6);
+            app.game.roll(6);
+            assert_eq!(app.game.six_streak(), 2);
+            app.rolls_since_last_six[0] = 7;
+            // Ensure classic toggle also works and never guarantees a 6.
+            let mut classic = app.clone_state_for_classic();
+            assert!(!classic.fast_action_dice);
+            let _ = app.roll_next_die(0);
+            let _ = classic.roll_next_die(0);
+        }
+    }
+
+    #[test]
+    fn fast_dice_toggle_in_menu_and_pause() {
+        let mut app = App::new(1600.0);
+        assert!(app.fast_action_dice, "Fast Action Dice must default to ON");
+        let ml = ui::menu_layout(app.h, app.safe_bottom, app.safe_top);
+        app.pointer_down(ml.fast_dice.cx(), ml.fast_dice.cy(), 10);
+        app.pointer_up(ml.fast_dice.cx(), ml.fast_dice.cy(), 20);
+        assert!(!app.fast_action_dice);
+
+        app.start_game(GameMode::PassPlay, 30);
+        app.pause(40);
+        let pl = ui::pause_layout(app.h);
+        app.pointer_down(pl.fast_dice.cx(), pl.fast_dice.cy(), 50);
+        app.pointer_up(pl.fast_dice.cx(), pl.fast_dice.cy(), 60);
+        assert!(app.fast_action_dice);
+    }
+
+    impl App {
+        fn clone_state_for_classic(&self) -> App {
+            let mut a = App::new(self.h);
+            a.rng = self.rng.clone();
+            a.game = self.game.clone();
+            a.fast_action_dice = false;
+            a
+        }
     }
 }

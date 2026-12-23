@@ -16,8 +16,8 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION_NAME="1.1.0"
-VERSION_CODE="2"
+VERSION_NAME="1.1.1"
+VERSION_CODE="3"
 ANDROID_JAR="${ANDROID_JAR:-$HOME/.cache/android-sdk/platform-35/android-35/android.jar}"
 KEYSTORE="${LUDO_KEYSTORE:-$HOME/.android/ludorust.keystore}"
 KEY_ALIAS="${LUDO_KEY_ALIAS:-ludorust}"

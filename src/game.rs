@@ -274,6 +274,57 @@ impl Game {
         self.tokens[player].iter().filter(|&&p| p != YARD).count()
     }
 
+    /// True when all 4 of `player`'s tokens are locked inside the yard (base).
+    pub fn all_tokens_in_yard(&self, player: usize) -> bool {
+        self.tokens[player].iter().all(|&p| p == YARD)
+    }
+
+    /// Distinct die values (`1..=6`) that allow `player` to legally capture at
+    /// least one opponent token on a non-safe shared-track square.
+    ///
+    /// Ignores safe/star squares, inactive seats, teammates (in 2v2), and
+    /// moves that turn into the home column (`to > LAST_TRACK`).
+    pub fn capture_roll_values(&self, player: usize) -> Vec<u8> {
+        let mut vals = Vec::new();
+        if !self.active[player] {
+            return vals;
+        }
+        let my_team = self.team[player];
+        for t in 0..TOKENS_PER_PLAYER {
+            let from = self.tokens[player][t];
+            if !(0..=LAST_TRACK).contains(&from) {
+                continue;
+            }
+            let Some(from_cell) = Self::track_index(player, from) else {
+                continue;
+            };
+            for die in 1..=6u8 {
+                let to = from + die as i8;
+                if to > LAST_TRACK {
+                    continue;
+                }
+                let target_cell = ((from_cell as i16 + die as i16) % 52) as u8;
+                if Self::is_safe_cell(target_cell) {
+                    continue;
+                }
+                let hits_opp = (0..PLAYERS).any(|opp| {
+                    opp != player
+                        && self.active[opp]
+                        && self.team[opp] != my_team
+                        && (0..TOKENS_PER_PLAYER).any(|ot| {
+                            let op = self.tokens[opp][ot];
+                            (0..=LAST_TRACK).contains(&op)
+                                && Self::track_index(opp, op) == Some(target_cell)
+                        })
+                });
+                if hits_opp && !vals.contains(&die) {
+                    vals.push(die);
+                }
+            }
+        }
+        vals
+    }
+
     pub fn is_safe_cell(track_index: u8) -> bool {
         SAFE_CELLS.contains(&track_index)
     }
@@ -757,5 +808,32 @@ mod tests {
         assert_eq!(g.winning_team(), Some(0));
         assert_eq!(g.team_home_count(0), 8);
         assert_eq!(g.team_total_tokens(0), 8);
+    }
+
+    #[test]
+    fn capture_roll_values_respects_safe_squares_teams_and_home_turn() {
+        let mut g = Game::with_setup([true, true, true, true], [0, 1, 0, 1]);
+        assert!(g.all_tokens_in_yard(0));
+
+        // Red at progress 15 (track 15).
+        set_token(&mut g, 0, 0, 15);
+        assert!(!g.all_tokens_in_yard(0));
+        // Yellow (teammate) at track 17 -> progress 43 (must NOT be listed).
+        set_token(&mut g, 2, 0, 43);
+        // Blue (opponent) at track 19 -> progress 32 (non-safe, die = 4).
+        set_token(&mut g, 3, 0, 32);
+        // Green (opponent) at track 21 -> progress 8 (star/safe, must NOT be listed).
+        set_token(&mut g, 1, 0, 8);
+        assert_eq!(g.capture_roll_values(0), vec![4]);
+
+        // Red at progress 49 (track 49):
+        // - Blue at track 50 (progress 11): die 1 -> progress 50 (LAST_TRACK, valid capture!)
+        // - Blue at track 51 (progress 12): die 2 -> progress 51 (home column, NOT a capture!)
+        set_token(&mut g, 0, 1, 49);
+        set_token(&mut g, 3, 1, 11);
+        set_token(&mut g, 3, 2, 12);
+        let mut caps = g.capture_roll_values(0);
+        caps.sort();
+        assert_eq!(caps, vec![1, 4]);
     }
 }

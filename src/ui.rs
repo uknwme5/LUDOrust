@@ -74,6 +74,7 @@ pub struct MenuLayout {
     pub desc_y: f32,
     pub level_label_y: f32,
     pub level: Rect,
+    pub fast_dice: Rect,
     pub start: Rect,
     pub tip_y: f32,
     pub footer_y: f32,
@@ -122,19 +123,23 @@ pub fn menu_layout(h: f32, safe_bottom: f32, safe_top: f32) -> MenuLayout {
     let start_y = tip_y - 34.0 - start_h - extra * 0.14;
     let start = Rect::new(36.0, start_y, 648.0, start_h);
 
+    let fast_h = 54.0;
+    let fast_y = start.y - 20.0 - fast_h;
+    let fast_dice = Rect::new(72.0, fast_y, 576.0, fast_h);
+
     let level_h = 62.0;
-    let level_y = start.y - 26.0 - level_h;
+    let level_y = fast_dice.y - 22.0 - level_h;
     let level = Rect::new(56.0, level_y, 608.0, level_h);
     let level_label_y = level.y - 22.0;
 
-    let desc_y = level_label_y - 36.0;
+    let desc_y = level_label_y - 34.0;
     let format_h = 64.0;
-    let format_y = desc_y - 28.0 - format_h;
+    let format_y = desc_y - 26.0 - format_h;
     let format = Rect::new(36.0, format_y, 648.0, format_h);
     let format_label_y = format.y - 22.0;
 
     let tabs_h = 64.0;
-    let tabs_y = format_label_y - 24.0 - tabs_h;
+    let tabs_y = format_label_y - 22.0 - tabs_h;
     let tabs = Rect::new(36.0, tabs_y, 648.0, tabs_h);
 
     let rules_h = 112.0;
@@ -156,6 +161,7 @@ pub fn menu_layout(h: f32, safe_bottom: f32, safe_top: f32) -> MenuLayout {
         desc_y,
         level_label_y,
         level,
+        fast_dice,
         start,
         tip_y,
         footer_y,
@@ -239,17 +245,22 @@ pub struct PauseLayout {
     pub resume: Rect,
     pub restart: Rect,
     pub mute: Rect,
+    pub fast_dice: Rect,
     pub quit: Rect,
 }
 
 pub fn pause_layout(h: f32) -> PauseLayout {
     let card = Rect::new(80.0, (h - 506.0) * 0.46, 560.0, 506.0);
+    let row_w = card.w - 80.0;
+    let half_gap = 12.0;
+    let half_w = (row_w - half_gap) * 0.5;
     PauseLayout {
         card,
-        resume: Rect::new(card.x + 40.0, card.y + 180.0, card.w - 80.0, 74.0),
-        restart: Rect::new(card.x + 40.0, card.y + 268.0, card.w - 80.0, 70.0),
-        mute: Rect::new(card.x + 40.0, card.y + 354.0, card.w - 80.0, 62.0),
-        quit: Rect::new(card.x + 40.0, card.y + 432.0, card.w - 80.0, 52.0),
+        resume: Rect::new(card.x + 40.0, card.y + 180.0, row_w, 74.0),
+        restart: Rect::new(card.x + 40.0, card.y + 268.0, row_w, 70.0),
+        mute: Rect::new(card.x + 40.0, card.y + 354.0, half_w, 62.0),
+        fast_dice: Rect::new(card.x + 40.0 + half_w + half_gap, card.y + 354.0, half_w, 62.0),
+        quit: Rect::new(card.x + 40.0, card.y + 432.0, row_w, 52.0),
     }
 }
 
@@ -611,6 +622,10 @@ impl UiRenderer {
             draw_seat_preview(c, ml.level, app.pass_mode);
         }
 
+        // 3b. Fast Action Dice toggle pill.
+        let fast_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::MenuFastDice);
+        draw_fast_dice_toggle(c, ml.fast_dice, app.fast_action_dice, fast_pressed);
+
         // 4. Primary START button.
         let start_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::MenuStart);
         draw_primary_button(c, ml.start, "START GAME", start_pressed, H1, 1.4, Some(ButtonIcon::Play));
@@ -633,7 +648,7 @@ impl UiRenderer {
             ml.footer_y,
             Align::Center,
             0.8,
-            "LUDOrust v1.1.0 · Built with Rust",
+            "LUDOrust v1.1.1 · Built with Rust",
             MUTED,
             0.46,
         );
@@ -693,7 +708,7 @@ impl UiRenderer {
             gl.footer_y,
             Align::Center,
             0.8,
-            "LUDOrust v1.1.0",
+            "LUDOrust v1.1.1",
             MUTED,
             0.40,
         );
@@ -740,6 +755,55 @@ fn draw_seat_preview(c: &mut Canvas, r: Rect, mode: PassMode) {
             c.fill_circle(cx - 28.0, cy, 7.5, Color::rgba(255, 255, 255, 24));
             text::draw_text(c, BODY, cx + 10.0, cy - 0.5, Align::Center, 0.8, labels[p], MUTED_DARK, 0.65);
         }
+    }
+}
+
+fn draw_fast_dice_toggle(c: &mut Canvas, r: Rect, enabled: bool, pressed: bool) {
+    let dy = if pressed { 2.0 } else { 0.0 };
+    let y = r.y + dy;
+    let (top, bot, border) = if enabled {
+        (Color::rgba(36, 49, 102, 238), Color::rgba(20, 29, 66, 244), GOLD.with_alpha(155))
+    } else {
+        (Color::rgba(22, 29, 58, 225), Color::rgba(13, 18, 40, 234), Color::rgba(74, 86, 128, 130))
+    };
+    c.fill_round_rect_gradient(r.x, y, r.w, r.h, 22.0, top, bot);
+    c.stroke_round_rect(r.x + 0.7, y + 0.7, r.w - 1.4, r.h - 1.4, 21.3, 1.5, border);
+
+    // Mini die icon on the left.
+    let dx = r.x + 34.0;
+    let dcy = y + r.h * 0.5;
+    let die_col = if enabled { GOLD } else { MUTED };
+    c.fill_round_rect(dx - 12.0, dcy - 12.0, 24.0, 24.0, 6.0, die_col);
+    c.fill_circle(dx - 5.0, dcy - 5.0, 2.3, INK);
+    c.fill_circle(dx, dcy, 2.3, INK);
+    c.fill_circle(dx + 5.0, dcy + 5.0, 2.3, INK);
+
+    // Label in middle-left.
+    let label = if enabled { "FAST ACTION DICE" } else { "CLASSIC FAIR DICE" };
+    text::draw_text(
+        c,
+        BODY,
+        r.x + 62.0,
+        dcy - 0.5,
+        Align::Left,
+        0.7,
+        label,
+        if enabled { TEXT } else { MUTED },
+        0.96,
+    );
+
+    // Pill switch badge on the right.
+    let pill_w = 88.0;
+    let pill_h = 34.0;
+    let px = r.right() - 16.0 - pill_w;
+    let py = dcy - pill_h * 0.5;
+    if enabled {
+        c.fill_round_rect_gradient(px, py, pill_w, pill_h, 17.0, Color::hex(0xFFE18A), Color::hex(0xFFC64A));
+        text::draw_text(c, SMALL, px + pill_w * 0.5, dcy - 0.5, Align::Center, 1.0, "ON", INK, 1.0);
+    } else {
+        c.fill_round_rect(px, py, pill_w, pill_h, 17.0, Color::rgba(48, 56, 86, 220));
+        c.stroke_round_rect(px + 0.5, py + 0.5, pill_w - 1.0, pill_h - 1.0, 16.5, 1.2, MUTED_DARK.with_alpha(150));
+        text::draw_text(c, SMALL, px + pill_w * 0.5, dcy - 0.5, Align::Center, 1.0, "OFF", MUTED, 0.9);
     }
 }
 
@@ -1895,14 +1959,14 @@ fn draw_pause_buttons(c: &mut Canvas, app: &App) {
     let resume_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseResume);
     let restart_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseRestart);
     let mute_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseMute);
+    let fast_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseFastDice);
     let quit_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseQuit);
     draw_primary_button(c, pl.resume, "RESUME", resume_pressed, H1, 1.6, None);
     draw_secondary_button(c, pl.restart, "RESTART", restart_pressed, H1, 1.6, None);
 
-    // Sound toggle row inside pause menu.
-    let dy = if mute_pressed { 2.0 } else { 0.0 };
+    // Sound toggle button (left half).
     let mr = pl.mute;
-    let my = mr.y + dy;
+    let my = mr.y + if mute_pressed { 2.0 } else { 0.0 };
     c.fill_round_rect_gradient(
         mr.x,
         my,
@@ -1921,12 +1985,37 @@ fn draw_pause_buttons(c: &mut Canvas, app: &App) {
         1.5,
         if app.muted { Color::rgba(105, 114, 152, 130) } else { GOLD.with_alpha(150) },
     );
-    let slabel = if app.muted { "SOUND: OFF" } else { "SOUND: ON" };
+    let slabel = if app.muted { "SFX: OFF" } else { "SFX: ON" };
     let scol = if app.muted { MUTED } else { GOLD };
-    let tw = text::text_width(H2, slabel, 1.2);
-    let start = mr.cx() - (tw + 38.0) * 0.5;
-    draw_speaker_icon(c, start + 10.0, my + mr.h * 0.5, app.muted, scol);
-    text::draw_text(c, H2, start + 38.0, my + mr.h * 0.5 - 0.5, Align::Left, 1.2, slabel, scol, 1.0);
+    let tw = text::text_width(BODY, slabel, 0.8);
+    let start = mr.cx() - (tw + 32.0) * 0.5;
+    draw_speaker_icon(c, start + 8.0, my + mr.h * 0.5, app.muted, scol);
+    text::draw_text(c, BODY, start + 34.0, my + mr.h * 0.5 - 0.5, Align::Left, 0.8, slabel, scol, 1.0);
+
+    // Fast Action Dice toggle button (right half).
+    let fr = pl.fast_dice;
+    let fy = fr.y + if fast_pressed { 2.0 } else { 0.0 };
+    c.fill_round_rect_gradient(
+        fr.x,
+        fy,
+        fr.w,
+        fr.h,
+        22.0,
+        Color::rgba(28, 39, 82, 235),
+        Color::rgba(16, 24, 54, 240),
+    );
+    c.stroke_round_rect(
+        fr.x + 0.7,
+        fy + 0.7,
+        fr.w - 1.4,
+        fr.h - 1.4,
+        21.3,
+        1.5,
+        if app.fast_action_dice { GOLD.with_alpha(150) } else { Color::rgba(105, 114, 152, 130) },
+    );
+    let flabel = if app.fast_action_dice { "FAST: ON" } else { "FAIR: ON" };
+    let fcol = if app.fast_action_dice { GOLD } else { MUTED };
+    text::draw_text(c, BODY, fr.cx(), fy + fr.h * 0.5 - 0.5, Align::Center, 0.8, flabel, fcol, 1.0);
 
     let qcol = if quit_pressed { ORANGE } else { Color::hex(0xFFA28A) };
     text::draw_text(c, BODY, pl.quit.cx(), pl.quit.cy(), Align::Center, 1.8, "QUIT TO MENU", qcol, 0.96);

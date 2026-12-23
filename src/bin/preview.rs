@@ -93,6 +93,7 @@ fn find_red_win_seed() -> u64 {
 fn run_cpu_game_to_over(seed: u64, h: f32) -> App {
     let mut app = App::new(h);
     app.rng = Rng::from_seed(seed);
+    app.fast_action_dice = false;
     app.start_game(GameMode::Cpu, 0);
     app.is_cpu = [true, true, true, true];
     let mut now = 0u64;

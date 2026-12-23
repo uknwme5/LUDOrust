@@ -20,7 +20,7 @@
 
 ## Install on Android
 
-1. Download **`LUDOrust-v1.1.0.apk`** from the [Releases page](https://github.com/uknwme5/LUDOrust/releases/latest).
+1. Download **`LUDOrust-v1.1.1.apk`** from the [Releases page](https://github.com/uknwme5/LUDOrust/releases/latest).
 2. Open the file on your phone and allow installing from this source when prompted.
 3. Launch **LUDOrust** from your app drawer.
 
@@ -32,7 +32,7 @@
 | **Built for** | Android 15 (target SDK 35), 16 KB page compatible |
 | **Signed** | APK Signature Scheme v2 + v3 |
 
-> Prefer the command line? `adb install LUDOrust-v1.1.0.apk` works too.
+> Prefer the command line? `adb install LUDOrust-v1.1.1.apk` works too.
 
 ## Screenshots
 
@@ -64,6 +64,10 @@ All screenshots are rendered by the game's own renderer (see [`src/bin/preview.r
   - **4 Players** — free-for-all across all four corners.
   - **2v2 Dual-Control** — 2 human players, each controlling 2 opposite colors (8 tokens).
 - **Three CPU levels** — Easy often plays a random legal move; Normal picks strong moves with a little noise; Hard always plays the best-scoring move. The evaluation is team-aware and weighs captures, entering from the yard, finishing, safe squares and threats from opponents' tokens within striking distance.
+- **Fast Action Dice (toggleable, ON by default)** — switch between dynamic fast-paced dice and pure Classic Fair RNG from either the main menu or pause overlay (applies identically to humans and CPUs, while respecting the triple-six forfeit rule):
+  - **Unlock pity-timer** (ONLY when all 4 tokens are locked in the yard): ramps `40% → 60% → 80% → 100%` chance to roll a 6; resets immediately once a 6 is rolled or any token leaves the yard.
+  - **Mid-game pacing** (once 1+ token is out): uniform 1–6 on rolls 1–3, then gently ramps on rolls 4–8 without a 6 (guaranteed by roll 8).
+  - **Capture boost**: when 1–6 tiles behind a vulnerable opponent token on the shared track, 45% chance to roll a valid capture distance.
 - **Synthesized sound effects** — zero bloated audio files; crisp procedural PCM audio via OpenSL ES for dice rolls, ascending tile hops, captures, reaching home, win fanfare and UI taps, with a mute/unmute toggle on both the main menu and pause overlay.
 - **Smooth animations (~60 fps)**
   - Tile-by-tile parabolic token hops (including rolls of 1) with dynamic ground shadows and capture burst rings.
@@ -106,7 +110,7 @@ A quick tip: the **MENU** button (or the back button) pauses the game at any tim
 ### Preview / tests on any machine
 
 ```sh
-cargo test --lib                              # 34 unit tests (rules, AI, audio, app flow)
+cargo test --lib                              # 39 unit tests (rules, AI, dice, audio, app flow)
 cargo run --release --bin preview -- docs/screenshots   # render the screens as PPM images
 ```
 
@@ -125,7 +129,7 @@ keytool -genkeypair -keystore ~/.android/ludorust.keystore -storetype PKCS12 \
 
 # Build, align, sign and verify
 ./scripts/build_apk.sh
-# -> dist/LUDOrust-v1.1.0.apk
+# -> dist/LUDOrust-v1.1.1.apk
 ```
 
 The build script does everything without Gradle or Android Studio:
@@ -208,7 +212,7 @@ LUDOrust/
 
 ## Testing
 
-- **`cargo test --lib`** — 34 tests covering movement, captures, safe squares, home columns, exact-roll finishing, triple sixes, 1v1/3P/2v2 modes, team wins & friendly-fire protection, synthesized audio bounds, mute toggling, roll-of-1 hop animation paths, AI move selection, pause/resume timing and full CPU-vs-CPU games.
+- **`cargo test --lib`** — 39 tests covering movement, captures, safe squares, home columns, exact-roll finishing, triple sixes, 1v1/3P/2v2 modes, team wins & friendly-fire protection, Fast Action Dice pity-timer/pacing/capture-boost rules & Classic toggle, synthesized audio bounds, mute toggling, roll-of-1 hop animation paths, AI move selection, pause/resume timing and full CPU-vs-CPU games.
 - **`tools/android_smoke.rs`** — an on-device harness that loads the real `libludo.so`, stubs the `ANativeWindow`/`AInputQueue`/`ANativeActivity_finish` calls and drives the actual game thread: startup handshake, first frame, touches, back key, pause/resume, background/foreground cycles and destroy. It verifies, among other things, that the menu frame produced through the Android path is pixel-identical to the preview screenshot and that quitting to the menu restores that frame exactly.
 
 ## Credits
