@@ -1,0 +1,24 @@
+[package]
+name = "ludorust"
+version = "1.0.0"
+edition = "2021"
+authors = ["uknwme5"]
+description = "LUDOrust - a classic Ludo board game written in Rust"
+license = "MIT"
+repository = "https://github.com/uknwme5/LUDOrust"
+readme = "README.md"
+
+[lib]
+name = "ludo"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "preview"
+path = "src/bin/preview.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

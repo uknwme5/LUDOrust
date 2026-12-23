@@ -1,0 +1,1671 @@
+//! Layout and rendering for the menu, board, HUD and overlays.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::ai::Difficulty;
+use crate::app::{
+    App, GameMode, Hit, Phase, Screen, SettleReason, Toast, LOGICAL_WIDTH,
+};
+use crate::game::{
+    Game, HOME_COLUMNS, START_CELLS, TRACK, YARD_ORIGINS, YARD_SLOTS, FINISH,
+};
+use crate::render::{Canvas, Color};
+use crate::rng::Rng;
+use crate::text::{self, Align};
+use crate::text_atlas::{BODY, H1, H2, HERO, SMALL, TITLE};
+use crate::theme::*;
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    pub fn cx(&self) -> f32 {
+        self.x + self.w * 0.5
+    }
+
+    pub fn cy(&self) -> f32 {
+        self.y + self.h * 0.5
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn inset(&self, dx: f32, dy: f32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, self.w - dx * 2.0, self.h - dy * 2.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MenuLayout {
+    pub eyebrow_y: f32,
+    pub tiles_y: f32,
+    pub tile_size: f32,
+    pub tile_gap: f32,
+    pub pill: Rect,
+    pub tagline_y: f32,
+    pub rules: Rect,
+    pub cpu: Rect,
+    pub pass: Rect,
+    pub level_label_y: f32,
+    pub level: Rect,
+    pub tip_y: f32,
+    pub footer_y: f32,
+}
+
+impl MenuLayout {
+    pub fn tile_x(&self, index: usize) -> f32 {
+        let total = 4.0 * self.tile_size + 3.0 * self.tile_gap;
+        (LOGICAL_WIDTH - total) * 0.5 + index as f32 * (self.tile_size + self.tile_gap)
+    }
+
+    /// Full touch target for a difficulty segment.
+    pub fn segment(&self, index: usize) -> Rect {
+        let w = self.level.w / 3.0;
+        Rect::new(self.level.x + index as f32 * w, self.level.y, w, self.level.h)
+    }
+}
+
+pub fn menu_layout(h: f32) -> MenuLayout {
+    let extra = (h - 1280.0).max(0.0);
+    let top = 44.0 + extra * 0.08;
+    let eyebrow_y = top + 8.0;
+    let tile_size = 116.0;
+    let tile_gap = 14.0;
+    let tiles_y = top + 34.0 + extra * 0.035;
+    let pill_y = tiles_y + tile_size + 26.0 + extra * 0.02;
+    let pill = Rect::new(LOGICAL_WIDTH * 0.5 - 144.0, pill_y, 288.0, 52.0);
+    let tagline_y = pill.bottom() + 30.0 + extra * 0.02;
+
+    let cta_y = h - 500.0 - extra * 0.22;
+    let rules_y = ((tagline_y + 14.0) + cta_y) * 0.5 - 63.0;
+    let rules = Rect::new(32.0, rules_y, 656.0, 126.0);
+    let cpu = Rect::new(32.0, cta_y, 656.0, 88.0);
+    let pass = Rect::new(32.0, cpu.bottom() + 16.0, 656.0, 84.0);
+    let level_label_y = pass.bottom() + 30.0;
+    let level = Rect::new(96.0, level_label_y + 22.0, 528.0, 62.0);
+
+    MenuLayout {
+        eyebrow_y,
+        tiles_y,
+        tile_size,
+        tile_gap,
+        pill,
+        tagline_y,
+        rules,
+        cpu,
+        pass,
+        level_label_y,
+        level,
+        tip_y: h - 130.0,
+        footer_y: h - 48.0,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GameLayout {
+    pub header_y: f32,
+    pub header_menu: Rect,
+    pub cards_y: f32,
+    pub card_xs: [f32; 4],
+    pub card_w: f32,
+    pub card_h: f32,
+    pub board: Rect,
+    pub controls: Rect,
+    pub tip_y: f32,
+    pub footer_y: f32,
+}
+
+impl GameLayout {
+    pub fn card(&self, index: usize) -> Rect {
+        Rect::new(self.card_xs[index], self.cards_y, self.card_w, self.card_h)
+    }
+
+    pub fn grid_origin(&self) -> (f32, f32) {
+        (self.board.x + 10.0, self.board.y + 10.0)
+    }
+
+    pub fn cell(&self) -> f32 {
+        668.0 / 15.0
+    }
+
+    pub fn grid_to_screen(&self, gx: f32, gy: f32) -> (f32, f32) {
+        let (ox, oy) = self.grid_origin();
+        let cell = self.cell();
+        (ox + gx * cell, oy + gy * cell)
+    }
+}
+
+pub fn game_layout(h: f32) -> GameLayout {
+    let extra = (h - 1280.0).max(0.0);
+    let header_y = 30.0 + extra * 0.10;
+    let header_menu = Rect::new(LOGICAL_WIDTH - 20.0 - 108.0, header_y, 108.0, 46.0);
+    let cards_y = header_y + 48.0 + 16.0 + extra * 0.03;
+    let card_h = 86.0;
+    let card_w = (LOGICAL_WIDTH - 32.0 - 30.0) / 4.0;
+    let card_xs = [
+        16.0,
+        16.0 + (card_w + 10.0),
+        16.0 + (card_w + 10.0) * 2.0,
+        16.0 + (card_w + 10.0) * 3.0,
+    ];
+    let board_y = cards_y + card_h + 22.0 + extra * 0.04;
+    let board = Rect::new(16.0, board_y, 688.0, 688.0);
+    let controls_h = 208.0;
+    let tip_y = h - 58.0;
+    let footer_y = h - 30.0;
+    let avail = (tip_y - 14.0 - controls_h - board.bottom()).max(24.0);
+    let gap = 24.0 + (avail - 24.0) * 0.50;
+    let controls = Rect::new(16.0, board.bottom() + gap, 688.0, controls_h);
+
+    GameLayout {
+        header_y,
+        header_menu,
+        cards_y,
+        card_xs,
+        card_w,
+        card_h,
+        board,
+        controls,
+        tip_y,
+        footer_y,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PauseLayout {
+    pub card: Rect,
+    pub resume: Rect,
+    pub restart: Rect,
+    pub quit: Rect,
+}
+
+pub fn pause_layout(h: f32) -> PauseLayout {
+    let card = Rect::new(80.0, (h - 438.0) * 0.46, 560.0, 438.0);
+    PauseLayout {
+        card,
+        resume: Rect::new(card.x + 40.0, card.y + 186.0, card.w - 80.0, 74.0),
+        restart: Rect::new(card.x + 40.0, card.y + 274.0, card.w - 80.0, 70.0),
+        quit: Rect::new(card.x + 40.0, card.y + 358.0, card.w - 80.0, 52.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GameOverLayout {
+    pub card: Rect,
+    pub primary: Rect,
+    pub secondary: Rect,
+}
+
+pub fn game_over_layout(h: f32) -> GameOverLayout {
+    let card = Rect::new(64.0, (h - 500.0) * 0.46, 592.0, 500.0);
+    GameOverLayout {
+        card,
+        primary: Rect::new(card.x + 40.0, card.y + 300.0, 512.0, 80.0),
+        secondary: Rect::new(card.x + 40.0, card.y + 394.0, 512.0, 68.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer / caches
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayKey {
+    Pause,
+    /// Winner index (0..4) and mode (0 = vs CPU, 1 = pass & play) packed.
+    GameOver(u64),
+}
+
+pub struct UiRenderer {
+    pub w: usize,
+    pub h: usize,
+    bg_menu: Canvas,
+    bg_game: Canvas,
+    board: Canvas,
+    /// Per-player controls panel (shadow, gradient card, accent glow) baked once.
+    controls: [Canvas; 4],
+    /// Cached modal frame (paused / game over) including the scrim and card.
+    overlay: Option<(OverlayKey, Canvas)>,
+}
+
+impl UiRenderer {
+    pub fn new(w: usize, h: usize) -> Self {
+        let hf = h as f32;
+        Self {
+            w,
+            h,
+            bg_menu: build_background(w, h, true),
+            bg_game: build_background(w, h, false),
+            board: build_board(),
+            controls: [
+                build_controls_cache(hf, 0),
+                build_controls_cache(hf, 1),
+                build_controls_cache(hf, 2),
+                build_controls_cache(hf, 3),
+            ],
+            overlay: None,
+        }
+    }
+
+    pub fn resize(&mut self, w: usize, h: usize) {
+        if w != self.w || h != self.h {
+            *self = Self::new(w, h);
+        }
+    }
+
+    pub fn render(&mut self, app: &App, target: &mut Canvas) {
+        let want_h = target.h;
+        if target.w != self.w || want_h != self.h {
+            self.resize(target.w, want_h);
+        }
+        if app.screen == Screen::Menu {
+            self.overlay = None;
+            target.copy_from_opaque(&self.bg_menu);
+            self.draw_menu(app, target);
+            return;
+        }
+
+        // Pause and victory screens dim everything behind a modal card. Their
+        // backdrop never changes while they are open, so it is rendered once and
+        // reused; only buttons and confetti are drawn on top each frame.
+        let key = if matches!(app.phase, Phase::GameOver { .. }) {
+            let winner = app.game.winner().unwrap_or(0) as u64;
+            let mode = if app.mode == GameMode::Cpu { 0 } else { 1 };
+            Some(OverlayKey::GameOver(winner * 2 + mode))
+        } else if app.paused {
+            Some(OverlayKey::Pause)
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            let rebuild = self.overlay.as_ref().map(|(k, _)| *k) != Some(key);
+            if rebuild {
+                let frame = self.build_overlay_frame(app, key);
+                self.overlay = Some((key, frame));
+            }
+            let frame = &self.overlay.as_ref().unwrap().1;
+            target.copy_from_opaque(frame);
+            match key {
+                OverlayKey::Pause => draw_pause_buttons(target, app),
+                OverlayKey::GameOver(_) => {
+                    draw_game_over_buttons(target, app);
+                    let elapsed_s = match app.phase {
+                        Phase::GameOver { since } => app.now.saturating_sub(since) as f32 / 1000.0,
+                        _ => 0.0,
+                    };
+                    draw_confetti(target, app, elapsed_s);
+                }
+            }
+            return;
+        }
+
+        self.overlay = None;
+        target.copy_from_opaque(&self.bg_game);
+        self.draw_game(app, target);
+    }
+
+    fn build_overlay_frame(&self, app: &App, key: OverlayKey) -> Canvas {
+        let mut c = Canvas::new(self.w, self.h);
+        c.copy_from_opaque(&self.bg_game);
+        self.draw_game(app, &mut c);
+        match key {
+            OverlayKey::Pause => paint_pause(&mut c, app),
+            OverlayKey::GameOver(_) => paint_game_over(&mut c, app),
+        }
+        c
+    }
+
+    // -- Menu ---------------------------------------------------------------
+
+    fn draw_menu(&self, app: &App, c: &mut Canvas) {
+        let ml = menu_layout(app.h);
+        let now = app.now;
+
+        // Faint dotted halo behind the title tiles.
+        let halo_cy = ml.tiles_y + ml.tile_size * 0.5;
+        for i in 0..34 {
+            let a = i as f32 * TAU / 34.0 + 0.12;
+            let r = 292.0;
+            let x = LOGICAL_WIDTH * 0.5 + a.cos() * r;
+            let y = halo_cy + a.sin() * r * 0.62;
+            if y > 0.0 && y < app.h {
+                c.fill_circle(x, y, 2.1, Color::rgba(255, 255, 255, 22));
+            }
+        }
+        c.stroke_circle(LOGICAL_WIDTH * 0.5, halo_cy, 226.0, 1.2, Color::rgba(255, 255, 255, 16));
+        c.stroke_circle(LOGICAL_WIDTH * 0.5, halo_cy, 352.0, 1.2, Color::rgba(255, 255, 255, 10));
+
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            ml.eyebrow_y,
+            Align::Center,
+            4.4,
+            "CLASSIC BOARD GAME",
+            GOLD,
+            0.95,
+        );
+
+        // Four chunky title tiles: L U D O.
+        let letters = ['L', 'U', 'D', 'O'];
+        for (p, letter) in letters.iter().enumerate() {
+            draw_title_tile(c, ml.tile_x(p), ml.tiles_y, ml.tile_size, p, *letter);
+        }
+
+        // RUST EDITION pill.
+        c.fill_round_rect(ml.pill.x, ml.pill.y, ml.pill.w, ml.pill.h, ml.pill.h * 0.5, Color::rgba(255, 138, 76, 28));
+        c.stroke_round_rect(ml.pill.x, ml.pill.y, ml.pill.w, ml.pill.h, ml.pill.h * 0.5, 1.6, Color::rgba(255, 138, 76, 155));
+        let edition_w = text::text_width(BODY, "RUST EDITION", 4.6);
+        let edition_cx = LOGICAL_WIDTH * 0.5 + 9.0;
+        c.fill_circle(edition_cx - edition_w * 0.5 - 23.0, ml.pill.cy(), 5.0, ORANGE);
+        text::draw_text(
+            c,
+            BODY,
+            edition_cx,
+            ml.pill.cy() - 1.0,
+            Align::Center,
+            4.6,
+            "RUST EDITION",
+            Color::hex(0xFFB37F),
+            1.0,
+        );
+
+        text::draw_text(
+            c,
+            BODY,
+            LOGICAL_WIDTH * 0.5,
+            ml.tagline_y,
+            Align::Center,
+            0.15,
+            "Roll a 6 to enter · Bring all 4 tokens home",
+            MUTED,
+            0.95,
+        );
+
+        draw_rules_card(c, ml.rules);
+
+        let cpu_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::MenuCpu);
+        let pass_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::MenuPass);
+        draw_primary_button(c, ml.cpu, "PLAY VS CPU", cpu_pressed, H1, 1.3, Some(ButtonIcon::Play));
+        draw_secondary_button(c, ml.pass, "PASS & PLAY", pass_pressed, H1, 1.3, Some(ButtonIcon::People));
+
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            ml.level_label_y,
+            Align::Center,
+            3.4,
+            "CPU LEVEL",
+            MUTED,
+            0.9,
+        );
+
+        // Segmented difficulty control.
+        c.shadow_round_rect(ml.level.x, ml.level.y + 5.0, ml.level.w, ml.level.h, 24.0, 12.0, Color::rgba(0, 0, 0, 60));
+        c.fill_round_rect_gradient(
+            ml.level.x,
+            ml.level.y,
+            ml.level.w,
+            ml.level.h,
+            24.0,
+            Color::hex(0x10183A),
+            Color::hex(0x0B1230),
+        );
+        c.stroke_round_rect(ml.level.x, ml.level.y, ml.level.w, ml.level.h, 24.0, 1.5, Color::rgba(67, 83, 146, 150));
+        for i in 0..3 {
+            let diff = Difficulty::from_index(i);
+            let selected = app.difficulty == diff;
+            let hit = app.press.as_ref().map(|p| p.hit) == Some(Hit::MenuDifficulty(i));
+            let seg = ml.segment(i);
+            let inner = Rect::new(seg.x + 4.0, seg.y + 5.0, seg.w - 8.0, seg.h - 10.0);
+            if selected {
+                c.fill_round_rect(inner.x, inner.y + 3.0, inner.w, inner.h, 19.0, Color::rgba(0, 0, 0, 70));
+                c.fill_round_rect_gradient(
+                    inner.x,
+                    inner.y,
+                    inner.w,
+                    inner.h,
+                    19.0,
+                    Color::hex(0xFFE18A),
+                    Color::hex(0xFFC64A),
+                );
+                text::draw_text(c, H2, inner.cx(), inner.cy() - 0.5, Align::Center, 1.3, diff.label(), INK, 1.0);
+            } else {
+                if hit {
+                    c.fill_round_rect(inner.x, inner.y, inner.w, inner.h, 19.0, Color::rgba(255, 255, 255, 12));
+                }
+                text::draw_text(c, H2, inner.cx(), inner.cy() - 0.5, Align::Center, 1.3, diff.label(), MUTED, 0.82);
+            }
+        }
+
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            ml.tip_y,
+            Align::Center,
+            0.5,
+            "TIP · Safe squares are marked with a star",
+            MUTED,
+            0.62,
+        );
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            ml.footer_y,
+            Align::Center,
+            0.8,
+            "LUDOrust v1.0.0 · Built with Rust",
+            MUTED,
+            0.42,
+        );
+
+        // Soft pulsing hint that the primary button is alive.
+        let pulse = 0.5 + 0.5 * ((now as f32 / 900.0) * TAU).sin();
+        let _ = pulse;
+    }
+
+    // -- Game ---------------------------------------------------------------
+
+    fn draw_game(&self, app: &App, c: &mut Canvas) {
+        let gl = game_layout(app.h);
+        let now = app.now;
+        let game = &app.game;
+        let current = game.current();
+
+        // Header: tiny brand tiles + wordmark + menu button.
+        draw_brand(c, gl.header_y);
+        let menu_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseOpen);
+        draw_menu_button(c, gl.header_menu, menu_pressed);
+
+        // Player cards.
+        for p in 0..4 {
+            let active = p == current && !matches!(app.phase, Phase::GameOver { .. });
+            draw_player_card(c, gl.card(p), p, app, active, now);
+        }
+
+        // Board artwork (its drop shadow is baked into the background cache).
+        c.blit(&self.board, gl.board.x.round() as i32, gl.board.y.round() as i32, 1.0);
+
+        // Dynamic pieces and hints.
+        draw_board_overlays(c, app, &gl);
+
+        // Toast over the top edge of the board.
+        if let Some(toast) = &app.toast {
+            draw_toast(c, toast, &gl, now);
+        }
+
+        // Controls.
+        draw_controls(c, app, &gl, now, &self.controls);
+
+        // Footer tips.
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            gl.tip_y,
+            Align::Center,
+            0.6,
+            "ROLL 6 TO ENTER · EXACT ROLL TO FINISH",
+            MUTED,
+            0.58,
+        );
+        text::draw_text(
+            c,
+            SMALL,
+            LOGICAL_WIDTH * 0.5,
+            gl.footer_y,
+            Align::Center,
+            0.8,
+            "LUDOrust v1.0.0",
+            MUTED,
+            0.36,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu components
+// ---------------------------------------------------------------------------
+
+fn draw_title_tile(c: &mut Canvas, x: f32, y: f32, size: f32, player: usize, letter: char) {
+    let base = PLAYER_COLORS[player];
+    let light = PLAYER_LIGHTS[player];
+    let dark = PLAYER_DARKS[player];
+    let body_h = size - 8.0;
+    c.shadow_round_rect(x + 3.0, y + 15.0, size - 6.0, body_h, 27.0, 16.0, Color::rgba(0, 0, 0, 105));
+    // Dark bottom lip gives the tile a chunky key-cap look.
+    c.fill_round_rect(x, y + 9.0, size, body_h, 27.0, dark.mix(Color::hex(0x000000), 0.16));
+    c.fill_round_rect_gradient(
+        x,
+        y,
+        size,
+        body_h,
+        27.0,
+        light.mix(base, 0.42),
+        base.mix(dark, 0.10),
+    );
+    c.stroke_round_rect(x + 0.6, y + 0.6, size - 1.2, body_h - 1.2, 26.4, 1.6, Color::rgba(255, 255, 255, 62));
+    // Glossy strip near the top.
+    c.fill_round_rect(x + 17.0, y + 8.0, size - 34.0, 14.0, 7.0, Color::rgba(255, 255, 255, 42));
+    let text_color = on_player_color(player);
+    let shadow = if player == 2 { Color::hex(0xA56C06) } else { dark.mix(Color::hex(0x000000), 0.25) };
+    text::draw_text_shadow(
+        c,
+        TITLE,
+        x + size * 0.5,
+        y + body_h * 0.5 + 2.0,
+        Align::Center,
+        0.0,
+        &letter.to_string(),
+        text_color,
+        1.0,
+        shadow,
+        4.0,
+    );
+}
+
+fn draw_rules_card(c: &mut Canvas, r: Rect) {
+    c.shadow_round_rect(r.x + 2.0, r.y + 9.0, r.w - 4.0, r.h, 28.0, 18.0, Color::rgba(0, 0, 0, 85));
+    c.fill_round_rect_gradient(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        28.0,
+        Color::rgba(30, 42, 90, 225),
+        Color::rgba(17, 25, 58, 232),
+    );
+    c.stroke_round_rect(r.x, r.y, r.w, r.h, 28.0, 1.5, Color::rgba(74, 92, 158, 150));
+    // Dividers.
+    for i in 1..3 {
+        let x = r.x + r.w * i as f32 / 3.0;
+        c.line(x, r.y + 22.0, x, r.bottom() - 22.0, 1.3, Color::rgba(255, 255, 255, 20));
+    }
+    let centers = [r.x + r.w / 6.0, r.x + r.w * 0.5, r.x + r.w * 5.0 / 6.0];
+    let badge_y = r.y + 43.0;
+
+    // Badge 1: roll a six.
+    draw_badge(c, centers[0], badge_y, GOLD, GOLD_DUST.darken(0.25));
+    text::draw_text(c, H2, centers[0], badge_y - 0.5, Align::Center, 0.0, "6", INK, 1.0);
+
+    // Badge 2: capture target.
+    let capture_red = PLAYER_COLORS[0];
+    draw_badge(c, centers[1], badge_y, PLAYER_LIGHTS[0].mix(capture_red, 0.3), PLAYER_DARKS[0]);
+    c.stroke_circle(centers[1], badge_y, 9.5, 3.0, Color::rgba(255, 255, 255, 240));
+    c.fill_circle(centers[1], badge_y, 3.2, Color::rgba(255, 255, 255, 245));
+
+    // Badge 3: bring all four home (little house icon).
+    draw_badge(c, centers[2], badge_y, PLAYER_LIGHTS[1].mix(PLAYER_COLORS[1], 0.3), PLAYER_DARKS[1]);
+    let hx = centers[2];
+    let hy = badge_y;
+    c.fill_polygon(
+        &[(hx - 11.5, hy), (hx, hy - 11.5), (hx + 11.5, hy)],
+        Color::rgba(255, 255, 255, 245),
+    );
+    c.fill_round_rect(hx - 8.0, hy - 1.0, 16.0, 11.5, 2.0, Color::rgba(255, 255, 255, 245));
+    c.fill_round_rect(hx - 2.6, hy + 3.0, 5.2, 7.5, 1.5, PLAYER_DARKS[1]);
+
+    let labels = ["ROLL A 6 TO ENTER", "LAND TO CAPTURE", "BRING ALL 4 HOME"];
+    for (i, label) in labels.iter().enumerate() {
+        text::draw_text(
+            c,
+            SMALL,
+            centers[i],
+            r.y + 93.0,
+            Align::Center,
+            0.35,
+            label,
+            Color::hex(0xE7EAF8),
+            0.95,
+        );
+    }
+}
+
+fn draw_badge(c: &mut Canvas, cx: f32, cy: f32, light: Color, dark: Color) {
+    c.fill_circle(cx, cy + 3.0, 21.0, Color::rgba(0, 0, 0, 70));
+    c.fill_circle_radial(cx, cy, 21.0, light, dark, -5.0, -6.0);
+    c.stroke_circle(cx, cy, 20.5, 1.5, Color::rgba(255, 255, 255, 70));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonIcon {
+    Play,
+    People,
+}
+
+fn draw_primary_button(
+    c: &mut Canvas,
+    r: Rect,
+    label: &str,
+    pressed: bool,
+    style: usize,
+    tracking: f32,
+    icon: Option<ButtonIcon>,
+) {
+    let dy = if pressed { 4.0 } else { 0.0 };
+    let y = r.y + dy;
+    if !pressed {
+        c.shadow_round_rect(r.x + 3.0, r.y + 14.0, r.w - 6.0, r.h - 4.0, 28.0, 19.0, Color::rgba(0, 0, 0, 100));
+    }
+    // Bottom lip (stays put when the cap is pressed).
+    c.fill_round_rect(r.x, r.y + 8.0, r.w, r.h - 8.0, 27.0, GOLD_DUST.darken(0.22));
+    c.fill_round_rect_gradient(
+        r.x,
+        y,
+        r.w,
+        r.h - 8.0,
+        27.0,
+        Color::hex(0xFFE38F),
+        Color::hex(0xFFC74B),
+    );
+    c.stroke_round_rect(r.x + 0.6, y + 0.6, r.w - 1.2, r.h - 9.2, 26.4, 1.5, Color::rgba(255, 255, 255, 115));
+    c.fill_round_rect(r.x + 26.0, y + 7.0, r.w - 52.0, 14.0, 7.0, Color::rgba(255, 255, 255, 46));
+
+    let cy = y + (r.h - 8.0) * 0.5;
+    let tw = text::text_width(style, label, tracking);
+    let icon_w = if icon.is_some() { 36.0 } else { 0.0 };
+    let gap = if icon.is_some() { 12.0 } else { 0.0 };
+    let total = icon_w + gap + tw;
+    let start = r.cx() - total * 0.5;
+    if let Some(kind) = icon {
+        draw_button_icon(c, kind, start + icon_w * 0.5, cy, true);
+    }
+    text::draw_text(c, style, start + icon_w + gap, cy - 1.0, Align::Left, tracking, label, INK, 1.0);
+}
+
+fn draw_secondary_button(
+    c: &mut Canvas,
+    r: Rect,
+    label: &str,
+    pressed: bool,
+    style: usize,
+    tracking: f32,
+    icon: Option<ButtonIcon>,
+) {
+    let dy = if pressed { 4.0 } else { 0.0 };
+    let y = r.y + dy;
+    if !pressed {
+        c.shadow_round_rect(r.x + 3.0, r.y + 13.0, r.w - 6.0, r.h - 4.0, 27.0, 17.0, Color::rgba(0, 0, 0, 85));
+    }
+    c.fill_round_rect(r.x, r.y + 7.0, r.w, r.h - 7.0, 26.0, Color::hex(0x080D21));
+    c.fill_round_rect_gradient(
+        r.x,
+        y,
+        r.w,
+        r.h - 7.0,
+        26.0,
+        Color::hex(0x2C3B79),
+        Color::hex(0x1B2653),
+    );
+    c.stroke_round_rect(r.x + 0.6, y + 0.6, r.w - 1.2, r.h - 8.2, 25.4, 1.5, Color::rgba(99, 118, 190, 160));
+    c.fill_round_rect(r.x + 26.0, y + 7.0, r.w - 52.0, 12.0, 6.0, Color::rgba(255, 255, 255, 16));
+
+    let cy = y + (r.h - 7.0) * 0.5;
+    let tw = text::text_width(style, label, tracking);
+    let icon_w = if icon.is_some() { 36.0 } else { 0.0 };
+    let gap = if icon.is_some() { 12.0 } else { 0.0 };
+    let total = icon_w + gap + tw;
+    let start = r.cx() - total * 0.5;
+    if let Some(kind) = icon {
+        draw_button_icon(c, kind, start + icon_w * 0.5, cy, false);
+    }
+    text::draw_text(c, style, start + icon_w + gap, cy - 1.0, Align::Left, tracking, label, TEXT, 1.0);
+}
+
+fn draw_button_icon(c: &mut Canvas, kind: ButtonIcon, cx: f32, cy: f32, primary: bool) {
+    match kind {
+        ButtonIcon::Play => {
+            c.fill_polygon(
+                &[(cx - 8.0, cy - 12.0), (cx - 8.0, cy + 12.0), (cx + 13.0, cy)],
+                INK.with_alpha(235),
+            );
+        }
+        ButtonIcon::People => {
+            let c1 = if primary { INK } else { GOLD };
+            let c2 = if primary { INK.with_alpha(150) } else { ORANGE };
+            // Two little rounded pawns, back one first.
+            let px = cx + 8.0;
+            c.fill_circle(px, cy - 8.0, 5.6, c2);
+            c.fill_round_rect(px - 9.5, cy, 19.0, 11.5, 5.5, c2);
+            let px = cx - 7.0;
+            c.fill_circle(px, cy - 8.0, 5.8, c1);
+            c.fill_round_rect(px - 10.0, cy, 20.0, 11.5, 5.5, c1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background and board cache
+// ---------------------------------------------------------------------------
+
+fn build_background(w: usize, h: usize, menu: bool) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    let hf = h.max(2) as f32;
+    for y in 0..h {
+        let t = y as f32 / (hf - 1.0);
+        // Slightly ease the gradient so the top stays rich and the bottom deep.
+        let tt = t * t * (3.0 - 2.0 * t);
+        let col = BG_TOP.mix(BG_BOTTOM, 0.25 + tt * 0.75);
+        let start = y * w * 4;
+        for px in c.pixels[start..start + w * 4].chunks_exact_mut(4) {
+            px[0] = col.r;
+            px[1] = col.g;
+            px[2] = col.b;
+            px[3] = 255;
+        }
+    }
+
+    if menu {
+        c.radial_glow(w as f32 * 0.88, hf * 0.08, hf * 0.34, Color::hex(0x3D5BFF), 0.30);
+        c.radial_glow(w as f32 * 0.02, hf * 0.42, hf * 0.28, Color::hex(0xFF5D4A), 0.12);
+        c.radial_glow(w as f32 * 0.92, hf * 0.78, hf * 0.32, Color::hex(0x14B88A), 0.10);
+        c.radial_glow(w as f32 * 0.35, hf * 0.96, hf * 0.30, Color::hex(0x6A4DFF), 0.12);
+    } else {
+        let gl = game_layout(hf);
+        c.radial_glow(w as f32 * 0.5, gl.board.cy(), 560.0, Color::hex(0x3A5CFF), 0.24);
+        c.radial_glow(w as f32 * 0.02, hf * 0.18, hf * 0.25, Color::hex(0xFF5D4A), 0.09);
+        c.radial_glow(w as f32 * 0.98, hf * 0.82, hf * 0.27, Color::hex(0x18B58A), 0.08);
+        c.radial_glow(w as f32 * 0.5, hf * 1.02, hf * 0.25, Color::hex(0x6A4DFF), 0.12);
+    }
+
+    // A few faint "stardust" specks for texture.
+    let mut rng = Rng::from_seed(if menu { 0x51A7_2026 } else { 0xB0A2_D00D });
+    for _ in 0..70 {
+        let x = rng.next_f32() * w as f32;
+        let y = rng.next_f32() * hf;
+        let r = 0.7 + rng.next_f32() * 1.1;
+        let a = 7 + (rng.next_f32() * 14.0) as u8;
+        c.fill_circle(x, y, r, Color::rgba(255, 255, 255, a));
+    }
+
+    if !menu {
+        // The board's drop shadow and the four idle player cards never change
+        // while a game is running, so they are painted into the backdrop.
+        let gl = game_layout(hf);
+        c.shadow_round_rect(
+            gl.board.x + 2.0,
+            gl.board.y + 12.0,
+            gl.board.w - 4.0,
+            gl.board.h - 4.0,
+            36.0,
+            26.0,
+            Color::rgba(0, 0, 0, 150),
+        );
+        for p in 0..4 {
+            paint_idle_card(&mut c, gl.card(p), p);
+        }
+    }
+    c
+}
+
+fn paint_idle_card(c: &mut Canvas, r: Rect, player: usize) {
+    let base = PLAYER_COLORS[player];
+    c.shadow_round_rect(r.x + 1.0, r.y + 5.0, r.w - 2.0, r.h, 22.0, 10.0, Color::rgba(0, 0, 0, 55));
+    c.fill_round_rect_gradient(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        22.0,
+        Color::rgba(28, 40, 86, 238),
+        Color::rgba(17, 25, 57, 240),
+    );
+    c.stroke_round_rect(r.x + 0.7, r.y + 0.7, r.w - 1.4, r.h - 1.4, 21.3, 1.5, Color::rgba(65, 82, 145, 160));
+    // Slim colour marker on the left.
+    c.fill_round_rect(r.x + 10.0, r.y + 18.0, 4.0, r.h - 36.0, 2.0, base.with_alpha(220));
+}
+
+fn cell_rect(gx: f32, gy: f32, cell: f32, col: u8, row: u8, inset: f32) -> Rect {
+    Rect::new(
+        gx + col as f32 * cell + inset,
+        gy + row as f32 * cell + inset,
+        cell - inset * 2.0,
+        cell - inset * 2.0,
+    )
+}
+
+fn build_board() -> Canvas {
+    let mut c = Canvas::new(688, 688);
+    let gx = 10.0_f32;
+    let gy = 10.0_f32;
+    let cell = 668.0_f32 / 15.0;
+
+    // Frame.
+    c.fill_round_rect_gradient(0.5, 0.5, 687.0, 687.0, 34.0, BOARD_BG_TOP, BOARD_BG_BOTTOM);
+    c.stroke_round_rect(1.0, 1.0, 686.0, 686.0, 33.5, 1.6, Color::rgba(18, 25, 54, 46));
+
+    // Four yards (coloured corner boxes with a cream panel and four token slots).
+    for p in 0..4 {
+        let (uc, ur) = YARD_ORIGINS[p];
+        let x = gx + uc * cell;
+        let y = gy + ur * cell;
+        let size = 6.0 * cell;
+        let base = PLAYER_COLORS[p];
+        let light = PLAYER_LIGHTS[p];
+        let dark = PLAYER_DARKS[p];
+        c.fill_round_rect_gradient(
+            x,
+            y,
+            size,
+            size,
+            23.0,
+            light.mix(base, 0.52),
+            base.mix(dark, 0.08),
+        );
+        c.stroke_round_rect(x + 0.7, y + 0.7, size - 1.4, size - 1.4, 22.3, 1.8, dark.with_alpha(110));
+        c.stroke_round_rect(x + 2.2, y + 2.2, size - 4.4, size - 4.4, 21.4, 1.0, Color::rgba(255, 255, 255, 54));
+
+        let inset = 0.74 * cell;
+        let px = x + inset;
+        let py = y + inset;
+        let ps = size - inset * 2.0;
+        c.fill_round_rect(px, py + 2.0, ps, ps, 20.0, Color::rgba(0, 0, 0, 26));
+        c.fill_round_rect_gradient(px, py, ps, ps, 20.0, Color::hex(0xFFFEFB), YARD_PANEL);
+        c.stroke_round_rect(px, py, ps, ps, 20.0, 1.6, base.with_alpha(70));
+
+        for slot in 0..4 {
+            let (scx, scy) = YARD_SLOTS[slot];
+            let cx = gx + (uc + scx) * cell;
+            let cy = gy + (ur + scy) * cell;
+            c.fill_circle(cx, cy, 0.57 * cell, base.with_alpha(24));
+            c.stroke_circle(cx, cy, 0.56 * cell, 3.0, base.with_alpha(185));
+        }
+    }
+
+    // Shared track: 52 rounded cells.
+    for (index, &(col, row)) in TRACK.iter().enumerate() {
+        let cell_idx = index as u8;
+        let rect = cell_rect(gx, gy, cell, col, row, 1.55);
+        let start_owner = (0..4).find(|&p| START_CELLS[p] == cell_idx);
+        let safe_owner = if cell_idx >= 8 && (cell_idx - 8) % 13 == 0 {
+            Some(((cell_idx - 8) / 13) as usize)
+        } else {
+            None
+        };
+
+        if let Some(p) = start_owner {
+            let base = PLAYER_COLORS[p];
+            let top = PLAYER_LIGHTS[p].mix(base, 0.5);
+            let bottom = base.mix(PLAYER_DARKS[p], 0.10);
+            c.fill_round_rect_gradient(rect.x, rect.y, rect.w, rect.h, 8.0, top, bottom);
+            c.stroke_round_rect(rect.x + 0.6, rect.y + 0.6, rect.w - 1.2, rect.h - 1.2, 7.4, 1.4, PLAYER_DARKS[p].with_alpha(150));
+            let star = if p == 2 { INK.with_alpha(150) } else { Color::rgba(255, 255, 255, 235) };
+            c.fill_star(rect.cx(), rect.cy(), 0.30 * cell, 0.132 * cell, 0.0, star);
+        } else if let Some(p) = safe_owner {
+            let base = PLAYER_COLORS[p];
+            c.fill_round_rect_gradient(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                8.0,
+                base.mix(CELL_BG, 0.82),
+                base.mix(CELL_BG, 0.68),
+            );
+            c.stroke_round_rect(
+                rect.x + 0.6,
+                rect.y + 0.6,
+                rect.w - 1.2,
+                rect.h - 1.2,
+                7.4,
+                1.4,
+                base.mix(CELL_BORDER, 0.35).with_alpha(255),
+            );
+            let star = if p == 2 { Color::hex(0xD99B18) } else { base };
+            c.fill_star(rect.cx(), rect.cy(), 0.29 * cell, 0.128 * cell, 0.0, star.with_alpha(238));
+        } else {
+            c.fill_round_rect_gradient(rect.x, rect.y, rect.w, rect.h, 8.0, CELL_BG, Color::hex(0xFCF8F1));
+            c.stroke_round_rect(rect.x + 0.6, rect.y + 0.6, rect.w - 1.2, rect.h - 1.2, 7.4, 1.4, CELL_BORDER);
+        }
+    }
+
+    // Home columns: five coloured squares with a small chevron pointing inward.
+    let inward = [(1.0_f32, 0.0_f32), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    for p in 0..4 {
+        let base = PLAYER_COLORS[p];
+        let light = PLAYER_LIGHTS[p];
+        let dark = PLAYER_DARKS[p];
+        let (dx, dy) = inward[p];
+        for &(col, row) in HOME_COLUMNS[p].iter() {
+            let rect = cell_rect(gx, gy, cell, col, row, 1.55);
+            c.fill_round_rect_gradient(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                8.0,
+                light.mix(base, 0.48),
+                base.mix(dark, 0.08),
+            );
+            c.stroke_round_rect(rect.x + 0.6, rect.y + 0.6, rect.w - 1.2, rect.h - 1.2, 7.4, 1.4, dark.with_alpha(130));
+            let cx = rect.cx();
+            let cy = rect.cy();
+            let tip = (cx + dx * 7.8, cy + dy * 7.8);
+            let back = (cx - dx * 2.8, cy - dy * 2.8);
+            let perp = (-dy, dx);
+            let b1 = (back.0 + perp.0 * 7.2, back.1 + perp.1 * 7.2);
+            let b2 = (back.0 - perp.0 * 7.2, back.1 - perp.1 * 7.2);
+            let chev = if p == 2 { INK.with_alpha(105) } else { Color::rgba(255, 255, 255, 165) };
+            c.line(tip.0, tip.1, b1.0, b1.1, 3.1, chev);
+            c.line(tip.0, tip.1, b2.0, b2.1, 3.1, chev);
+        }
+    }
+
+    // Centre home: four triangles meeting in the middle.
+    let px = gx + 6.0 * cell;
+    let py = gy + 6.0 * cell;
+    let size = 3.0 * cell;
+    c.fill_round_rect(px + 1.0, py + 1.0, size - 2.0, size - 2.0, 23.0, Color::hex(0xFFFCF7));
+    c.stroke_round_rect(px + 1.2, py + 1.2, size - 2.4, size - 2.4, 22.8, 1.6, Color::rgba(18, 25, 54, 40));
+    let inset = 5.0;
+    let x0 = px + inset;
+    let x1 = px + size - inset;
+    let y0 = py + inset;
+    let y1 = py + size - inset;
+    let cx = px + size * 0.5;
+    let cy = py + size * 0.5;
+    // Red (left), Green (top), Yellow (right), Blue (bottom).
+    c.fill_polygon(&[(x0, y0), (x0, y1), (cx, cy)], PLAYER_COLORS[0]);
+    c.fill_polygon(&[(x0, y0), (x1, y0), (cx, cy)], PLAYER_COLORS[1]);
+    c.fill_polygon(&[(x1, y0), (x1, y1), (cx, cy)], PLAYER_COLORS[2]);
+    c.fill_polygon(&[(x0, y1), (x1, y1), (cx, cy)], PLAYER_COLORS[3]);
+    // Thin highlights along the outer edges and white separators.
+    for p in 0..4 {
+        c.line(x0, y0, cx, cy, 2.6, Color::rgba(255, 255, 255, 225));
+        let _ = p;
+    }
+    c.line(x0, y0, x1, y0, 2.6, Color::rgba(255, 255, 255, 200));
+    c.line(x1, y0, cx, cy, 2.6, Color::rgba(255, 255, 255, 225));
+    c.line(x1, y1, cx, cy, 2.6, Color::rgba(255, 255, 255, 225));
+    c.line(x0, y1, cx, cy, 2.6, Color::rgba(255, 255, 255, 225));
+    c.line(x0, y1, x1, y1, 2.6, Color::rgba(255, 255, 255, 200));
+    // Soft white centre jewel.
+    c.fill_circle(cx, cy, 10.0, Color::rgba(255, 255, 255, 235));
+    c.fill_circle(cx, cy, 5.0, Color::rgba(18, 25, 54, 36));
+
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Game components
+// ---------------------------------------------------------------------------
+
+fn draw_brand(c: &mut Canvas, header_y: f32) {
+    let cy = header_y + 23.0;
+    let mut x = 20.0;
+    for p in 0..4 {
+        c.fill_round_rect(x, cy - 8.5, 17.0, 17.0, 5.5, PLAYER_COLORS[p]);
+        c.stroke_round_rect(x + 0.4, cy - 8.1, 16.2, 16.2, 5.2, 1.0, Color::rgba(255, 255, 255, 55));
+        x += 20.0;
+    }
+    let ludo_x = x + 8.0;
+    let ludo_w = text::draw_text(c, H1, ludo_x, cy, Align::Left, 2.4, "LUDO", TEXT, 1.0);
+    let rust_x = ludo_x + ludo_w + 15.0;
+    text::draw_text(c, SMALL, rust_x, cy + 1.0, Align::Left, 2.0, "RUST EDITION", ORANGE, 0.9);
+}
+
+fn draw_menu_button(c: &mut Canvas, r: Rect, pressed: bool) {
+    let dy = if pressed { 2.0 } else { 0.0 };
+    let y = r.y + dy;
+    c.fill_round_rect_gradient(
+        r.x,
+        y,
+        r.w,
+        r.h,
+        18.0,
+        Color::rgba(36, 49, 102, 235),
+        Color::rgba(21, 30, 68, 240),
+    );
+    c.stroke_round_rect(r.x + 0.7, y + 0.7, r.w - 1.4, r.h - 1.4, 17.4, 1.5, Color::rgba(88, 107, 177, 170));
+    let cy = y + r.h * 0.5;
+    // Hamburger icon.
+    let ix = r.x + 21.0;
+    for k in 0..3 {
+        c.line(ix, cy - 5.0 + k as f32 * 5.0, ix + 15.0, cy - 5.0 + k as f32 * 5.0, 2.2, TEXT.with_alpha(225));
+    }
+    text::draw_text(c, SMALL, r.right() - 17.0, cy - 0.5, Align::Right, 1.6, "MENU", TEXT, 0.95);
+}
+
+fn draw_player_card(c: &mut Canvas, r: Rect, player: usize, app: &App, active: bool, now: u64) {
+    let base = PLAYER_COLORS[player];
+    let light = PLAYER_LIGHTS[player];
+    let dark = PLAYER_DARKS[player];
+    let home = app.game.home_count(player);
+
+    if active {
+        let pulse = 0.5 + 0.5 * ((now as f32 / 520.0) * TAU).sin();
+        let glow = base.with_alpha((95.0 + pulse * 38.0) as u8);
+        c.shadow_round_rect(r.x + 2.0, r.y + 6.0, r.w - 4.0, r.h, 22.0, 18.0, glow);
+        // Dark lip for depth.
+        c.fill_round_rect(r.x, r.y + 4.0, r.w, r.h, 22.0, dark.mix(Color::hex(0x000000), 0.18));
+        c.fill_round_rect_gradient(r.x, r.y, r.w, r.h - 3.0, 22.0, light.mix(base, 0.30), base.mix(dark, 0.10));
+        c.stroke_round_rect(r.x + 0.7, r.y + 0.7, r.w - 1.4, r.h - 4.4, 21.3, 1.5, Color::rgba(255, 255, 255, 85));
+        c.fill_round_rect(r.x + 14.0, r.y + 6.0, r.w - 28.0, 10.0, 5.0, Color::rgba(255, 255, 255, 36));
+    }
+    // Idle cards are already part of the background cache; only the labels and
+    // home pips are drawn here for every card.
+
+    let on_color = on_player_color(player);
+    let name = app.player_name(player);
+    let pad = if active { 14.0 } else { 22.0 };
+    let name_color = if active { on_color } else { TEXT.with_alpha(230) };
+    let count_color = if active { on_color.with_alpha(210) } else { MUTED };
+
+    text::draw_text(c, H2, r.x + pad, r.y + 24.0, Align::Left, 0.2, name, name_color, 1.0);
+    let count = format!("{home}/4");
+    text::draw_text(c, BODY, r.right() - pad, r.y + 25.0, Align::Right, 0.2, &count, count_color, 1.0);
+
+    for k in 0..4 {
+        let cx = r.x + pad + 6.0 + k as f32 * 17.0;
+        let cy = r.y + 62.0;
+        let filled = k < home;
+        if filled {
+            let col = if active { on_color } else { base };
+            c.fill_circle(cx, cy + 1.0, 6.0, Color::rgba(0, 0, 0, 38));
+            c.fill_circle_radial(cx, cy, 6.0, col.lighten(0.25), col, -1.5, -2.0);
+        } else {
+            let ring = if active { on_color.with_alpha(105) } else { base.with_alpha(190) };
+            c.fill_circle(cx, cy, 5.2, if active { on_color.with_alpha(28) } else { Color::rgba(255, 255, 255, 10) });
+            c.stroke_circle(cx, cy, 5.2, 1.8, ring);
+        }
+    }
+}
+
+fn draw_token(c: &mut Canvas, cx: f32, cy: f32, r: f32, player: usize, alpha: f32) {
+    let base = PLAYER_COLORS[player];
+    let light = PLAYER_LIGHTS[player];
+    let dark = PLAYER_DARKS[player];
+    let rim = if player == 2 { dark.mix(Color::hex(0x5B3A00), 0.35) } else { dark.mix(Color::hex(0x000000), 0.22) };
+    if alpha >= 0.99 {
+        c.fill_ellipse(cx, cy + r * 0.34, r * 1.02, r * 0.82, Color::rgba(6, 10, 25, 70));
+    }
+    // Dark rim / base.
+    c.fill_circle(cx, cy, r, rim.with_alpha((255.0 * alpha) as u8));
+    let inner_r = (r - (r * 0.14).max(1.8)).max(1.5);
+    // Main body with a soft top-left highlight.
+    c.fill_circle_radial(
+        cx,
+        cy - r * 0.04,
+        inner_r,
+        light.mix(base, 0.34).with_alpha((255.0 * alpha) as u8),
+        base.mix(dark, 0.10).with_alpha((255.0 * alpha) as u8),
+        -r * 0.34,
+        -r * 0.40,
+    );
+    if r >= 9.0 {
+        // Glossy inner ring.
+        c.stroke_circle(cx, cy, inner_r * 0.60, (r * 0.075).max(1.2), Color::rgba(255, 255, 255, (58.0 * alpha) as u8));
+        // Specular highlight.
+        c.fill_ellipse(cx - r * 0.28, cy - r * 0.38, r * 0.28, r * 0.16, Color::rgba(255, 255, 255, (105.0 * alpha) as u8));
+        // Bottom inner shade.
+        c.fill_ellipse(cx + r * 0.10, cy + r * 0.55, r * 0.42, r * 0.12, Color::rgba(0, 0, 0, (26.0 * alpha) as u8));
+    }
+}
+
+fn draw_board_overlays(c: &mut Canvas, app: &App, gl: &GameLayout) {
+    let game = &app.game;
+    let current = game.current();
+    let now = app.now;
+
+    // Locate every token that should be drawn statically.
+    struct TokenView {
+        player: usize,
+        token: usize,
+        progress: i8,
+        sx: f32,
+        sy: f32,
+        radius: f32,
+        group_index: usize,
+        group_count: usize,
+    }
+
+    let moving = match &app.phase {
+        Phase::Moving { token, .. } => Some(*token),
+        _ => None,
+    };
+
+    let mut raw: Vec<(usize, usize, i8, f32, f32)> = Vec::new();
+    for p in 0..4 {
+        for t in 0..4 {
+            if p == current && moving == Some(t) {
+                continue;
+            }
+            let progress = game.token(p, t);
+            let (gx, gy) = Game::token_grid_pos(p, t, progress);
+            raw.push((p, t, progress, gx, gy));
+        }
+    }
+
+    let mut views: Vec<TokenView> = Vec::new();
+    for (i, &(p, t, progress, gx, gy)) in raw.iter().enumerate() {
+        let same: Vec<usize> = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, _, x, y))| (x - gx).abs() < 0.01 && (y - gy).abs() < 0.01)
+            .map(|(j, _)| j)
+            .collect();
+        let group_count = same.len();
+        let group_index = same.iter().position(|&j| j == i).unwrap_or(0);
+        let finished = progress == FINISH;
+        let base_r = if finished { 0.155 * gl.cell() } else { 15.6 };
+        let (sx, sy) = gl.grid_to_screen(gx, gy);
+        views.push(TokenView {
+            player: p,
+            token: t,
+            progress,
+            sx,
+            sy,
+            radius: base_r,
+            group_index,
+            group_count,
+        });
+    }
+
+    // Positions after applying the stack fan-out.
+    let mut final_pos: Vec<(f32, f32, f32)> = Vec::with_capacity(views.len());
+    for v in &views {
+        if v.group_count > 1 {
+            let n = v.group_count;
+            let i = v.group_index as f32 - (n - 1) as f32 * 0.5;
+            let ox = i * 5.7;
+            let oy = -i * 3.9;
+            let shrink = if n >= 3 { 0.82 } else { 0.92 };
+            let r = v.radius * shrink;
+            final_pos.push((v.sx + ox, v.sy + oy + if v.radius > 10.0 { 0.0 } else { 0.0 }, r));
+        } else {
+            final_pos.push((v.sx, v.sy, v.radius));
+        }
+    }
+
+    // Move hints for a human choosing a token.
+    let human_choose = matches!(app.phase, Phase::Choose { .. }) && !app.is_cpu[current];
+    if human_choose {
+        let moves = game.legal_moves();
+        let pulse = 0.5 + 0.5 * ((now as f32 / 360.0) * TAU).sin();
+        let pressed_index = match app.press.as_ref().map(|p| p.hit) {
+            Some(Hit::Token(idx)) => Some(idx),
+            _ => None,
+        };
+
+        // Destination markers (deduplicated by square).
+        let mut dests: Vec<(i32, i32, f32, f32)> = Vec::new();
+        for mv in moves {
+            let (dgx, dgy) = Game::token_grid_pos(current, mv.token, mv.to);
+            let (dsx, dsy) = gl.grid_to_screen(dgx, dgy);
+            let key = ((dgx * 100.0).round() as i32, (dgy * 100.0).round() as i32);
+            if !dests.iter().any(|(kx, ky, _, _)| *kx == key.0 && *ky == key.1) {
+                dests.push((key.0, key.1, dsx, dsy));
+            }
+        }
+        for &(_, _, dsx, dsy) in &dests {
+            c.fill_circle(dsx, dsy, 15.0, Color::rgba(255, 209, 92, 34));
+            c.stroke_circle(dsx, dsy, 13.0 + pulse * 1.5, 2.6, GOLD.with_alpha(215));
+            c.fill_circle(dsx, dsy, 3.2, GOLD.with_alpha(230));
+        }
+
+        // Halos around movable tokens.
+        for (move_index, mv) in moves.iter().enumerate() {
+            let view_index = views
+                .iter()
+                .position(|v| v.player == current && v.token == mv.token && v.progress < FINISH);
+            let Some(vi) = view_index else { continue };
+            let (sx, sy, r) = final_pos[vi];
+            let pressed = pressed_index == Some(move_index);
+            let rr = r + 6.5 + pulse * 2.0 + if pressed { 2.0 } else { 0.0 };
+            c.fill_circle(sx, sy, rr + 4.0, GOLD.with_alpha(if pressed { 55 } else { 36 }));
+            c.stroke_circle(sx, sy, rr, if pressed { 4.2 } else { 3.2 }, GOLD.with_alpha(if pressed { 255 } else { 238 }));
+            // Tiny pointer bump above the token.
+            let by = sy - rr - 10.0 - pulse * 2.5;
+            c.fill_polygon(
+                &[(sx - 6.5, by - 2.0), (sx + 6.5, by - 2.0), (sx, by + 7.5)],
+                GOLD.with_alpha(240),
+            );
+        }
+    }
+
+    // Tokens that are sitting in the centre home slots first, then everything else.
+    for pass in 0..2 {
+        for (idx, view) in views.iter().enumerate() {
+            let is_finished = view.progress == FINISH;
+            if (pass == 0) != is_finished {
+                continue;
+            }
+            let (sx, sy, r) = final_pos[idx];
+            // When tokens are stacked on a safe square, the single top token
+            // should be visually on top of the ones behind it.
+            draw_token(c, sx, sy, r, view.player, 1.0);
+        }
+    }
+
+    // The animated token in transit.
+    if let Phase::Moving { token, path, since, duration_ms, .. } = &app.phase {
+        if path.len() >= 2 {
+            let elapsed = now.saturating_sub(*since) as f32;
+            let t = (elapsed / duration_ms.max(1.0)).clamp(0.0, 1.0);
+            let segments = (path.len() - 1) as f32;
+            let f = t * segments;
+            let seg = (f.floor() as usize).min(path.len() - 2);
+            let local = (f - seg as f32).clamp(0.0, 1.0);
+            let eased = local * local * (3.0 - 2.0 * local);
+            let (ax, ay) = path[seg];
+            let (bx, by) = path[seg + 1];
+            let gx = ax + (bx - ax) * eased;
+            let gy = ay + (by - ay) * eased;
+            let (sx, sy) = gl.grid_to_screen(gx, gy);
+            let hop = (local * PI).sin() * 8.5;
+            let finish_xy = Game::token_grid_pos(current, *token, FINISH);
+            let final_home = seg == path.len() - 2 && path.last().copied() == Some(finish_xy);
+            let big_r = 17.4 + 1.2 * (local * PI).sin();
+            let small_r = 0.155 * gl.cell();
+            let radius = if final_home { big_r + (small_r - big_r) * eased } else { big_r };
+            // Ground shadow stays on the square while the token hops.
+            c.fill_ellipse(sx, sy + 10.0, radius * 0.85 - hop * 0.25, 5.5, Color::rgba(6, 10, 25, 52));
+            draw_token(c, sx, sy - hop - 1.0, radius, current, 1.0);
+            let _ = token;
+        }
+    }
+}
+
+fn draw_toast(c: &mut Canvas, toast: &Toast, gl: &GameLayout, now: u64) {
+    let age = now.saturating_sub(toast.start);
+    if age >= toast.duration {
+        return;
+    }
+    let reveal = (age as f32 / 130.0).clamp(0.0, 1.0).min(((toast.duration - age) as f32 / 280.0).clamp(0.0, 1.0));
+    let alpha = reveal.clamp(0.0, 1.0);
+    let tw = text::text_width(BODY, &toast.text, 1.1);
+    let w = tw + 54.0;
+    let h = 44.0;
+    let x = gl.board.cx() - w * 0.5;
+    let y = gl.board.y + 24.0 - (1.0 - reveal) * 10.0;
+    c.shadow_round_rect(x + 2.0, y + 7.0, w - 4.0, h, 22.0, 14.0, Color::rgba(0, 0, 0, (95.0 * alpha) as u8));
+    c.fill_round_rect_gradient(
+        x,
+        y,
+        w,
+        h,
+        22.0,
+        Color::rgba(25, 35, 78, (244.0 * alpha) as u8),
+        Color::rgba(13, 20, 48, (246.0 * alpha) as u8),
+    );
+    c.stroke_round_rect(x + 0.7, y + 0.7, w - 1.4, h - 1.4, 21.3, 1.6, toast.accent.with_alpha((190.0 * alpha) as u8));
+    let dot_x = x + 23.0;
+    c.fill_circle(dot_x, y + h * 0.5, 4.2, toast.accent.with_alpha((240.0 * alpha) as u8));
+    text::draw_text(c, BODY, x + 37.0, y + h * 0.5 - 1.0, Align::Left, 1.1, &toast.text, TEXT, alpha);
+}
+
+/// Top/bottom padding around the controls card inside its cached bitmap.
+const CONTROLS_PAD_TOP: f32 = 16.0;
+const CONTROLS_PAD_BOTTOM: f32 = 40.0;
+
+/// Top-left corner of the controls cache inside the canvas, as `(x, y)`.
+fn controls_cache_origin(h: f32) -> (f32, f32) {
+    let r = game_layout(h).controls;
+    (0.0, (r.y - CONTROLS_PAD_TOP).floor())
+}
+
+/// Bake the controls card (shadow, gradient, border and the current player's
+/// accent glow) into a canvas that can be blitted in one go.
+fn build_controls_cache(h: f32, player: usize) -> Canvas {
+    let r = game_layout(h).controls;
+    let (_, oy) = controls_cache_origin(h);
+    let top = r.y - oy;
+    let height = (top + r.h + CONTROLS_PAD_BOTTOM).ceil() as usize;
+    let mut c = Canvas::new(LOGICAL_WIDTH as usize, height);
+    let x = r.x;
+    let y = top;
+    c.shadow_round_rect(x + 2.0, y + 10.0, r.w - 4.0, r.h, 32.0, 22.0, Color::rgba(0, 0, 0, 105));
+    c.fill_round_rect_gradient(
+        x,
+        y,
+        r.w,
+        r.h,
+        32.0,
+        Color::rgba(31, 43, 90, 244),
+        Color::rgba(15, 23, 54, 246),
+    );
+    c.stroke_round_rect(x + 0.8, y + 0.8, r.w - 1.6, r.h - 1.6, 31.2, 1.6, Color::rgba(74, 94, 166, 165));
+    // Soft player-coloured accent in the top-left corner.
+    c.radial_glow(x + 70.0, y + 20.0, 170.0, PLAYER_COLORS[player], 0.10);
+    c
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_controls(c: &mut Canvas, app: &App, gl: &GameLayout, now: u64, cache: &[Canvas; 4]) {
+    let r = gl.controls;
+    let game = &app.game;
+    let current = game.current();
+    let human = !app.is_cpu[current];
+    let accent = PLAYER_LIGHTS[current];
+
+    let (ox, oy) = controls_cache_origin(app.h);
+    c.blit(&cache[current], ox as i32, oy as i32, 1.0);
+
+    // In single-player Red is "YOU"; in Pass & Play every seat is named by colour.
+    let turn_label = if app.mode == GameMode::Cpu && current == 0 {
+        "YOUR TURN".to_string()
+    } else {
+        format!("{}'S TURN", app.player_name(current))
+    };
+
+    // Build the three lines of status text.
+    let (title, subtitle): (&str, &str) = match &app.phase {
+        Phase::Roll { .. } => {
+            if human {
+                ("ROLL THE DICE", "Tap the dice. A 6 brings a token out.")
+            } else {
+                ("THINKING...", "Your opponent is about to roll.")
+            }
+        }
+        Phase::Rolling { .. } => ("ROLLING...", "Round and round it goes."),
+        Phase::Choose { .. } => {
+            if human {
+                ("YOUR MOVE", "Tap a glowing token to move it.")
+            } else {
+                ("CHOOSING A MOVE", "Your opponent is scanning the board.")
+            }
+        }
+        Phase::Moving { .. } => {
+            if human {
+                ("MOVING...", "Watch your token hop across the board.")
+            } else {
+                ("MOVING...", "Watch your opponent's token hop.")
+            }
+        }
+        Phase::Settle { reason, .. } => match reason {
+            SettleReason::TripleSix => ("THREE SIXES!", "Three 6s in a row forfeit the turn."),
+            SettleReason::NoMoves => ("NO MOVES", "Turn passes to the next player."),
+            SettleReason::RoundOver => ("ROUND OVER", "Let's see who takes the crown."),
+        },
+        Phase::GameOver { .. } => ("ALL HOME!", "Let's see who takes the crown."),
+        Phase::Idle => ("LET'S PLAY", "Roll a 6 to enter the board."),
+    };
+
+    // Label: coloured dot + "YOUR TURN" / "CPU 1'S TURN" / "RED'S TURN".
+    let label_x = r.x + 28.0;
+    let label_y = r.y + 35.0;
+    c.fill_circle(label_x + 5.0, label_y, 5.0, PLAYER_COLORS[current]);
+    c.stroke_circle(label_x + 5.0, label_y, 7.5, 1.3, accent.with_alpha(90));
+    text::draw_text(c, SMALL, label_x + 18.0, label_y - 0.5, Align::Left, 1.8, &turn_label, accent, 1.0);
+
+    text::draw_text(c, H1, r.x + 28.0, r.y + 79.0, Align::Left, 0.9, title, TEXT, 1.0);
+    text::draw_text(c, BODY, r.x + 28.0, r.y + 116.0, Align::Left, 0.05, subtitle, MUTED, 0.94);
+
+    // Dice area on the right.
+    let die_cx = r.right() - 92.0;
+    let die_cy = r.y + 93.0;
+    let can_roll = matches!(app.phase, Phase::Roll { .. }) && human;
+    let pressed_roll = app.press.as_ref().map(|p| p.hit) == Some(Hit::Roll);
+    let (die_face, die_alpha, wobble_y, die_size) = match &app.phase {
+        Phase::Rolling { since, face } => {
+            let elapsed = now.saturating_sub(*since);
+            let cycle = [3u8, 5, 2, 6, 1, 4, 2, 6];
+            let idx = ((elapsed / 70) as usize) % cycle.len();
+            let shown = if elapsed + 90 >= crate::app::ROLL_ANIM_MS { *face } else { cycle[idx] };
+            let bounce = ((elapsed as f32 / 75.0) * PI).sin().abs();
+            (shown, 1.0, -bounce * 9.0 + 2.0, 108.0 + bounce * 4.0)
+        }
+        _ => {
+            let idle = if game.dice() == 0 { 5 } else { game.dice() };
+            if can_roll {
+                let pulse = 0.5 + 0.5 * ((now as f32 / 480.0) * TAU).sin();
+                let size = 108.0 + pulse * 3.0;
+                let y = (now as f32 / 380.0).sin() * 3.0 + if pressed_roll { 4.0 } else { 0.0 };
+                (idle, 1.0, y, size)
+            } else {
+                (idle, 0.48, 0.0, 104.0)
+            }
+        }
+    };
+
+    if can_roll && !matches!(app.phase, Phase::Rolling { .. }) {
+        let pulse = 0.5 + 0.5 * ((now as f32 / 480.0) * TAU).sin();
+        c.radial_glow(die_cx, die_cy, 94.0, GOLD, 0.18 + pulse * 0.08);
+        c.stroke_circle(die_cx, die_cy, 65.0 + pulse * 3.0, 2.2, GOLD.with_alpha((130.0 + pulse * 70.0) as u8));
+    }
+    draw_die(c, die_cx, die_cy + wobble_y, die_size, die_face, die_alpha);
+
+    let caption = match &app.phase {
+        Phase::Roll { .. } if human => Some(("TAP TO ROLL", GOLD, 1.0)),
+        Phase::Roll { .. } => Some(("OPPONENT'S ROLL", MUTED, 0.78)),
+        Phase::Rolling { .. } => Some(("ROLLING...", GOLD, 0.95)),
+        Phase::Choose { .. } if human => Some(("PICK A TOKEN", GOLD, 0.96)),
+        Phase::Choose { .. } => Some(("THINKING...", MUTED, 0.78)),
+        Phase::Moving { .. } => Some(("MOVING...", MUTED, 0.78)),
+        _ => None,
+    };
+    if let Some((caption, col, a)) = caption {
+        text::draw_text(c, SMALL, die_cx, r.y + 174.0, Align::Center, 1.5, caption, col, a);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_die(c: &mut Canvas, cx: f32, cy: f32, size: f32, face: u8, alpha: f32) {
+    let half = size * 0.5;
+    let radius = size * 0.235;
+    let a8 = (255.0 * alpha) as u8;
+    if alpha > 0.8 {
+        c.fill_ellipse(cx, cy + half * 0.92, half * 0.78, half * 0.18, Color::rgba(0, 0, 0, (75.0 * alpha) as u8));
+    }
+    // Bottom lip and top face.
+    c.fill_round_rect(
+        cx - half,
+        cy - half + size * 0.055,
+        size,
+        size,
+        radius,
+        Color::hex(0xBEB19D).with_alpha(a8),
+    );
+    c.fill_round_rect_gradient(
+        cx - half,
+        cy - half,
+        size,
+        size - size * 0.055,
+        radius,
+        Color::hex(0xFFFEFB).with_alpha(a8),
+        Color::hex(0xEFE4D2).with_alpha(a8),
+    );
+    c.stroke_round_rect(
+        cx - half + 0.7,
+        cy - half + 0.7,
+        size - 1.4,
+        size - size * 0.055 - 1.4,
+        radius - 0.7,
+        1.6,
+        Color::rgba(255, 255, 255, (130.0 * alpha) as u8),
+    );
+    // Glossy top strip.
+    c.fill_round_rect(cx - half + size * 0.16, cy - half + size * 0.075, size * 0.68, size * 0.085, size * 0.042, Color::rgba(255, 255, 255, (80.0 * alpha) as u8));
+
+    let face = if (1..=6).contains(&face) { face } else { 5 };
+    let g = size * 0.25;
+    let pip_r = size * (if face == 1 { 0.115 } else { 0.083 });
+    let layout: &[(f32, f32)] = match face {
+        1 => &[(0.0, 0.0)],
+        2 => &[(-1.0, -1.0), (1.0, 1.0)],
+        3 => &[(-1.0, -1.0), (0.0, 0.0), (1.0, 1.0)],
+        4 => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)],
+        5 => &[(-1.0, -1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+        _ => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+    };
+    let face_cy = cy - size * 0.0275;
+    for &(dx, dy) in layout {
+        let px = cx + dx * g;
+        let py = face_cy + dy * g;
+        let pip_col = if face == 1 { Color::hex(0xE8513C) } else { INK };
+        c.fill_circle(px, py + pip_r * 0.10, pip_r, Color::rgba(0, 0, 0, (34.0 * alpha) as u8));
+        c.fill_circle(px, py, pip_r, pip_col.with_alpha(a8));
+        c.fill_circle(px - pip_r * 0.28, py - pip_r * 0.32, pip_r * 0.28, Color::rgba(255, 255, 255, (45.0 * alpha) as u8));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlays
+// ---------------------------------------------------------------------------
+
+fn draw_scrim(c: &mut Canvas, h: f32, alpha: f32) {
+    let _ = h;
+    c.overlay(Color::rgba(4, 7, 20, (255.0 * alpha) as u8));
+}
+
+/// Paint the static part of the pause overlay: scrim, card and headings.
+/// Buttons are drawn on top per frame by [`draw_pause_buttons`].
+fn paint_pause(c: &mut Canvas, app: &App) {
+    let pl = pause_layout(app.h);
+    draw_scrim(c, app.h, 0.76);
+    let r = pl.card;
+    c.shadow_round_rect(r.x + 4.0, r.y + 18.0, r.w - 8.0, r.h, 36.0, 34.0, Color::rgba(0, 0, 0, 165));
+    c.fill_round_rect_gradient(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        36.0,
+        Color::rgba(36, 48, 100, 252),
+        Color::rgba(16, 24, 56, 253),
+    );
+    c.stroke_round_rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, 35.0, 1.8, Color::rgba(90, 110, 186, 190));
+    c.radial_glow(r.cx(), r.y + 20.0, 240.0, Color::hex(0x4A66FF), 0.18);
+
+    text::draw_text(c, HERO, r.cx(), r.y + 72.0, Align::Center, 1.2, "PAUSED", TEXT, 1.0);
+    text::draw_text(c, BODY, r.cx(), r.y + 128.0, Align::Center, 0.1, "Take a breather. The board will wait.", MUTED, 0.95);
+}
+
+fn draw_pause_buttons(c: &mut Canvas, app: &App) {
+    let pl = pause_layout(app.h);
+    let resume_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseResume);
+    let restart_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseRestart);
+    let quit_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::PauseQuit);
+    draw_primary_button(c, pl.resume, "RESUME", resume_pressed, H1, 1.6, None);
+    draw_secondary_button(c, pl.restart, "RESTART", restart_pressed, H1, 1.6, None);
+    let qcol = if quit_pressed { ORANGE } else { Color::hex(0xFFA28A) };
+    text::draw_text(c, BODY, pl.quit.cx(), pl.quit.cy(), Align::Center, 1.8, "QUIT TO MENU", qcol, 0.96);
+}
+
+fn draw_confetti(c: &mut Canvas, app: &App, elapsed_s: f32) {
+    let h = app.h;
+    for p in &app.confetti {
+        let y = (p.y0 + p.speed * elapsed_s).rem_euclid(h + 90.0) - 45.0;
+        let x = p.x + (elapsed_s * 2.0 + p.phase).sin() * p.amp;
+        let angle = p.phase + elapsed_s * p.spin;
+        c.fill_round_rect_rot(x, y, p.w, p.h, p.h * 0.4, angle, p.color.with_alpha(235));
+    }
+}
+
+/// Paint the static part of the victory screen: scrim, winner card, medal and
+/// headings. Buttons and confetti are drawn on top per frame.
+fn paint_game_over(c: &mut Canvas, app: &App) {
+    let ol = game_over_layout(app.h);
+    let winner = app.game.winner().unwrap_or(0);
+    let wcol = PLAYER_COLORS[winner];
+    let wlight = PLAYER_LIGHTS[winner];
+    let wdark = PLAYER_DARKS[winner];
+
+    draw_scrim(c, app.h, 0.80);
+
+    let r = ol.card;
+    c.shadow_round_rect(r.x + 4.0, r.y + 20.0, r.w - 8.0, r.h, 40.0, 40.0, wcol.with_alpha(95));
+    c.fill_round_rect_gradient(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        40.0,
+        wdark.mix(Color::hex(0x18224B), 0.62),
+        Color::hex(0x0D1430),
+    );
+    c.stroke_round_rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, 39.0, 2.0, wlight.with_alpha(150));
+    c.radial_glow(r.cx(), r.y + 86.0, 230.0, wcol, 0.22);
+
+    // Winner medal: circular gradient badge + crown.
+    let bx = r.cx();
+    let by = r.y + 88.0;
+    c.fill_circle(bx, by + 6.0, 53.0, Color::rgba(0, 0, 0, 80));
+    c.fill_circle_radial(bx, by, 50.0, wlight.mix(wcol, 0.35), wdark, -14.0, -16.0);
+    c.stroke_circle(bx, by, 50.0, 3.2, GOLD);
+    c.stroke_circle(bx, by, 41.5, 1.4, Color::rgba(255, 255, 255, 75));
+    let crown_col = on_player_color(winner);
+    // Crown polygon.
+    let cw = 25.0;
+    let crown = [
+        (bx - cw, by + 8.0),
+        (bx - cw, by - 12.0),
+        (bx - cw * 0.50, by - 1.0),
+        (bx, by - 17.0),
+        (bx + cw * 0.50, by - 1.0),
+        (bx + cw, by - 12.0),
+        (bx + cw, by + 8.0),
+    ];
+    c.fill_polygon(&crown, crown_col.with_alpha(240));
+    c.fill_round_rect(bx - cw, by + 7.0, cw * 2.0, 5.5, 2.5, crown_col.with_alpha(240));
+    for (tx, ty) in [(bx - cw, by - 13.0), (bx, by - 18.0), (bx + cw, by - 13.0)] {
+        c.fill_circle(tx, ty, 3.2, crown_col.with_alpha(240));
+    }
+
+    text::draw_text(c, SMALL, r.cx(), r.y + 160.0, Align::Center, 4.2, "GAME OVER", GOLD, 0.95);
+
+    let heading = if app.mode == GameMode::Cpu && winner == 0 {
+        "YOU WIN!".to_string()
+    } else {
+        format!("{} WINS!", PLAYER_NAMES[winner])
+    };
+    text::draw_text_shadow(
+        c,
+        HERO,
+        r.cx(),
+        r.y + 208.0,
+        Align::Center,
+        1.0,
+        &heading,
+        wlight,
+        1.0,
+        Color::rgba(0, 0, 0, 150),
+        4.0,
+    );
+    let sub = if app.mode == GameMode::Cpu && winner != 0 {
+        "All four tokens are home. Rematch?".to_string()
+    } else if app.mode == GameMode::Cpu {
+        "All four of your tokens made it home.".to_string()
+    } else {
+        "All four tokens are home. Well played!".to_string()
+    };
+    text::draw_text(c, BODY, r.cx(), r.y + 252.0, Align::Center, 0.1, &sub, Color::hex(0xE3E7F7), 0.92);
+}
+
+fn draw_game_over_buttons(c: &mut Canvas, app: &App) {
+    let ol = game_over_layout(app.h);
+    let again_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::GameOverAgain);
+    let menu_pressed = app.press.as_ref().map(|p| p.hit) == Some(Hit::GameOverMenu);
+    draw_primary_button(c, ol.primary, "PLAY AGAIN", again_pressed, H1, 1.4, None);
+    draw_secondary_button(c, ol.secondary, "MAIN MENU", menu_pressed, H1, 1.4, None);
+}
+
+// Keep Game imported for downstream modules that use `ui::Rect` alongside it.
+#[allow(dead_code)]
+fn _touch(_: &Game) {}

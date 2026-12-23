@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+/build/
+
+# Distributable APKs (published as GitHub Release assets, rebuilt by scripts/build_apk.sh)
+/dist/
+
+# Preview converter scratch files
+*.ppm
+
+# Signing material - never commit keystores or passwords
+*.keystore
+*.jks
+*.keystore.pass
+*.idsig
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
